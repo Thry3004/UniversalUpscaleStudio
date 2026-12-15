@@ -1,0 +1,49 @@
+# Maintainer: Thierry Nicolas (Thry3004) <https://github.com/Thry3004/UniversalUpscaleStudio>
+pkgname=universal-upscale-studio
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Cross-platform PySide6 studio for DLSS, Ray Reconstruction, and Frame Generation presets"
+arch=('any')
+url="https://github.com/Thry3004/UniversalUpscaleStudio"
+license=('MIT')
+depends=(
+  'python'
+  'pyside6'
+  'pciutils'
+)
+optdepends=(
+  'nvidia-utils: NVIDIA GPU detection via nvidia-smi and NVAPI/Proton support'
+  'python-pynvml: Direct NVML telemetry queries'
+  'vulkan-icd-loader: Vulkan ICD verification'
+  'steam: Steam library auto-detection'
+  'heroic-games-launcher-bin: Heroic Games Launcher integration'
+  'lutris: Lutris library integration'
+)
+source=()
+sha256sums=()
+
+package() {
+  local root_dir
+  root_dir="$(cd "${startdir}/../.." && pwd)"
+
+  install -dm755 "${pkgdir}/opt/${pkgname}"
+  cp -a "${root_dir}/main.py" "${pkgdir}/opt/${pkgname}/"
+  cp -a "${root_dir}/core" "${pkgdir}/opt/${pkgname}/"
+  cp -a "${root_dir}/ui" "${pkgdir}/opt/${pkgname}/"
+  install -dm755 "${pkgdir}/opt/${pkgname}/mods_repo"
+  install -Dm644 "${root_dir}/mods_repo/README.md" "${pkgdir}/opt/${pkgname}/mods_repo/README.md"
+
+  install -dm755 "${pkgdir}/usr/bin"
+  cat << 'EOF' > "${pkgdir}/usr/bin/${pkgname}"
+#!/usr/bin/env sh
+exec python3 /opt/universal-upscale-studio/main.py "$@"
+EOF
+  chmod 755 "${pkgdir}/usr/bin/${pkgname}"
+
+  install -Dm644 \
+    "${startdir}/universal-upscale-studio.desktop" \
+    "${pkgdir}/usr/share/applications/${pkgname}.desktop"
+  install -Dm644 \
+    "${root_dir}/LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

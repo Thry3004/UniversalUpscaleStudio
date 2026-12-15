@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Universal Upscale & FrameGen Studio
+Comment=Gerencie presets de DLSS Super Resolution, Ray Reconstruction e Frame Generation
+Exec=universal-upscale-studio
+Icon=applications-games
+Terminal=false
+Categories=Utility;Game;
+Keywords=DLSS;FSR;FrameGen;OptiScaler;Proton;NVIDIA;
+StartupNotify=true
