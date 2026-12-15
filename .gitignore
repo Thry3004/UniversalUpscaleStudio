@@ -1,0 +1,44 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+ENV/
+env/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Build & packaging artifacts
+build/
+dist/
+Output/
+pkg/
+src/
+*.pkg.tar.zst
+*.exe
+*.spec.bak
+
+# Local user data & proprietary third-party binaries
+backups/
+config/
+logs/
+mods_repo/*.dll
+mods_repo/*.ini
+mods_repo/*.asi
+mods_repo/*.so
+!mods_repo/README.md
+!mods_repo/.gitkeep
+
+# IDE & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
