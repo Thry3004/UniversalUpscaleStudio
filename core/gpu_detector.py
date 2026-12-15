@@ -1,0 +1,450 @@
+"""Cross-platform GPU auto-detection and hardware tier classification."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+
+
+class GPUTier(str, Enum):
+    """Hardware capability profile used for dynamic preset recommendations."""
+
+    NVIDIA_TURING_AMPERE = "NVIDIA_TURING_AMPERE"
+    NVIDIA_ADA = "NVIDIA_ADA"
+    NVIDIA_BLACKWELL = "NVIDIA_BLACKWELL"
+    AMD_INTEL_GENERIC = "AMD_INTEL_GENERIC"
+
+
+@dataclass(frozen=True, slots=True)
+class GPUInfo:
+    """Normalized GPU metadata and feature support flags."""
+
+    model: str
+    vendor: str
+    vram_mb: int
+    driver_version: str
+    tier: GPUTier
+    supports_dlss_sr: bool
+    supports_dlss_rr: bool
+    supports_native_fg: bool
+    supports_native_mfg: bool
+    supports_fp8: bool
+    detection_source: str
+
+    @property
+    def vram_gb(self) -> float:
+        return round(self.vram_mb / 1024.0, 1) if self.vram_mb > 0 else 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class SystemGraphicsStatus:
+    """OS-level graphics stack readiness (HAGS on Windows, Vulkan/NVAPI on Linux)."""
+
+    platform: str
+    hags_enabled: bool | None
+    vulkan_icd_count: int
+    nvapi_ready: bool
+    summary: str
+
+
+_RTX_SERIES_RE = re.compile(r"\bRTX\s*(?:PRO\s*)?(\d{4})\b", re.IGNORECASE)
+_QUADRO_RTX_RE = re.compile(r"\b(?:Quadro\s*)?RTX\s*(\d{4})\b", re.IGNORECASE)
+
+
+def classify_gpu_tier(model: str, vendor: str = "") -> GPUTier:
+    """Classify a GPU into one of the four architectural tiers."""
+    upper_model = (model or "").upper()
+    upper_vendor = (vendor or "").upper()
+
+    is_amd_or_intel = (
+        "AMD" in upper_vendor
+        or "RADEON" in upper_model
+        or "INTEL" in upper_vendor
+        or "ARC" in upper_model
+        or "IRIS" in upper_model
+        or "UHD GRAPHICS" in upper_model
+    )
+    if is_amd_or_intel and "NVIDIA" not in upper_model and "GEFORCE" not in upper_model:
+        return GPUTier.AMD_INTEL_GENERIC
+
+    match = _RTX_SERIES_RE.search(upper_model) or _QUADRO_RTX_RE.search(upper_model)
+    if match:
+        series_num = int(match.group(1))
+        if 5000 <= series_num < 6000:
+            return GPUTier.NVIDIA_BLACKWELL
+        if 4000 <= series_num < 5000:
+            return GPUTier.NVIDIA_ADA
+        if 2000 <= series_num < 4000:
+            return GPUTier.NVIDIA_TURING_AMPERE
+
+    # Workstation Ada / Blackwell naming fallback
+    if "BLACKWELL" in upper_model or "B100" in upper_model or "B200" in upper_model:
+        return GPUTier.NVIDIA_BLACKWELL
+    if "ADA" in upper_model and "NVIDIA" in (upper_model + " " + upper_vendor):
+        return GPUTier.NVIDIA_ADA
+
+    return GPUTier.AMD_INTEL_GENERIC
+
+
+def build_gpu_info(
+    model: str,
+    vendor: str,
+    vram_mb: int,
+    driver_version: str,
+    detection_source: str,
+) -> GPUInfo:
+    """Construct a GPUInfo object with derived capability flags from its tier."""
+    tier = classify_gpu_tier(model, vendor)
+    supports_dlss = tier in (
+        GPUTier.NVIDIA_TURING_AMPERE,
+        GPUTier.NVIDIA_ADA,
+        GPUTier.NVIDIA_BLACKWELL,
+    )
+    supports_fg = tier in (GPUTier.NVIDIA_ADA, GPUTier.NVIDIA_BLACKWELL)
+    supports_mfg = tier == GPUTier.NVIDIA_BLACKWELL
+    supports_fp8 = tier in (GPUTier.NVIDIA_ADA, GPUTier.NVIDIA_BLACKWELL)
+
+    return GPUInfo(
+        model=model.strip() or "GPU Desconhecida",
+        vendor=vendor.strip() or "Unknown",
+        vram_mb=max(0, int(vram_mb)),
+        driver_version=driver_version.strip() or "Desconhecido",
+        tier=tier,
+        supports_dlss_sr=supports_dlss,
+        supports_dlss_rr=supports_dlss,
+        supports_native_fg=supports_fg,
+        supports_native_mfg=supports_mfg,
+        supports_fp8=supports_fp8,
+        detection_source=detection_source,
+    )
+
+
+def parse_nvidia_smi_output(output: str) -> GPUInfo | None:
+    """Parse CSV output from `nvidia-smi --query-gpu=name,memory.total,driver_version`."""
+    for line in output.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3 or not parts[0]:
+            continue
+        name = parts[0]
+        vram_digits = re.sub(r"[^\d]", "", parts[1])
+        vram_mb = int(vram_digits) if vram_digits else 0
+        driver = parts[2]
+        return build_gpu_info(
+            model=name,
+            vendor="NVIDIA",
+            vram_mb=vram_mb,
+            driver_version=driver,
+            detection_source="nvidia-smi",
+        )
+    return None
+
+
+def parse_lspci_output(output: str) -> GPUInfo | None:
+    """Parse `lspci -nnk` output for VGA / 3D / Display controllers."""
+    candidates: list[tuple[int, str, str]] = []
+    for line in output.splitlines():
+        if not any(tag in line for tag in ("VGA compatible controller", "3D controller", "Display controller")):
+            continue
+        # Strip PCI address and class prefix
+        desc = line.split(":", 2)[-1].strip()
+        # Clean PCI IDs like [10de:2484]
+        clean_desc = re.sub(r"\s*\[[0-9a-fA-F]{4}:[0-9a-fA-F]{4}\]", "", desc).strip()
+        upper = clean_desc.upper()
+        if "NVIDIA" in upper:
+            candidates.append((3, "NVIDIA", clean_desc))
+        elif "AMD" in upper or "ATI" in upper or "RADEON" in upper:
+            candidates.append((2, "AMD", clean_desc))
+        elif "INTEL" in upper:
+            priority = 2 if "ARC" in upper else 1
+            candidates.append((priority, "Intel", clean_desc))
+        else:
+            candidates.append((0, "Unknown", clean_desc))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, vendor, model = candidates[0]
+    return build_gpu_info(
+        model=model,
+        vendor=vendor,
+        vram_mb=0,
+        driver_version="Kernel/Mesa",
+        detection_source="lspci",
+    )
+
+
+def _probe_pynvml() -> GPUInfo | None:
+    try:
+        import pynvml  # type: ignore[import-not-found]
+    except Exception:
+        return None
+
+    try:
+        pynvml.nvmlInit()
+        count = pynvml.nvmlDeviceGetCount()
+        if count < 1:
+            return None
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        raw_name = pynvml.nvmlDeviceGetName(handle)
+        name = raw_name.decode("utf-8", errors="ignore") if isinstance(raw_name, bytes) else str(raw_name)
+        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        vram_mb = int(mem.total // (1024 * 1024))
+        raw_drv = pynvml.nvmlSystemGetDriverVersion()
+        driver = raw_drv.decode("utf-8", errors="ignore") if isinstance(raw_drv, bytes) else str(raw_drv)
+        return build_gpu_info(
+            model=name,
+            vendor="NVIDIA",
+            vram_mb=vram_mb,
+            driver_version=driver,
+            detection_source="pynvml",
+        )
+    except Exception:
+        return None
+    finally:
+        try:
+            pynvml.nvmlShutdown()
+        except Exception:
+            pass
+
+
+def _probe_nvidia_smi() -> GPUInfo | None:
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,driver_version",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return parse_nvidia_smi_output(proc.stdout)
+    except Exception:
+        pass
+    return None
+
+
+def _probe_windows_wmi() -> GPUInfo | None:
+    # Try native python `wmi` package first if present
+    try:
+        import wmi  # type: ignore[import-not-found]
+
+        conn = wmi.WMI()
+        controllers = conn.Win32_VideoController()
+        best = _select_best_windows_controller(
+            [
+                {
+                    "Name": getattr(c, "Name", "") or "",
+                    "AdapterCompatibility": getattr(c, "AdapterCompatibility", "") or "",
+                    "AdapterRAM": getattr(c, "AdapterRAM", 0) or 0,
+                    "DriverVersion": getattr(c, "DriverVersion", "") or "",
+                }
+                for c in controllers
+            ]
+        )
+        if best:
+            return best
+    except Exception:
+        pass
+
+    # Fallback to PowerShell CIM query (works without external WMI package)
+    try:
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterCompatibility,AdapterRAM,DriverVersion | ConvertTo-Json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            items = data if isinstance(data, list) else [data]
+            return _select_best_windows_controller(items)
+    except Exception:
+        pass
+    return None
+
+
+def _select_best_windows_controller(items: list[dict]) -> GPUInfo | None:
+    scored: list[tuple[int, GPUInfo]] = []
+    for item in items:
+        name = str(item.get("Name") or "").strip()
+        if not name:
+            continue
+        vendor = str(item.get("AdapterCompatibility") or "Unknown").strip()
+        ram_bytes = int(item.get("AdapterRAM") or 0)
+        vram_mb = max(0, ram_bytes // (1024 * 1024))
+        driver = str(item.get("DriverVersion") or "Desconhecido").strip()
+        info = build_gpu_info(
+            model=name,
+            vendor=vendor,
+            vram_mb=vram_mb,
+            driver_version=driver,
+            detection_source="wmi",
+        )
+        score = 0
+        if info.tier != GPUTier.AMD_INTEL_GENERIC:
+            score += 30
+        if "AMD" in vendor.upper() or "RADEON" in name.upper() or "ARC" in name.upper():
+            score += 20
+        if "MICROSOFT BASIC" in name.upper():
+            score -= 50
+        score += min(10, vram_mb // 1024)
+        scored.append((score, info))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return scored[0][1]
+
+
+def _probe_linux_sysfs_and_lspci() -> GPUInfo | None:
+    lspci_info: GPUInfo | None = None
+    try:
+        proc = subprocess.run(
+            ["lspci", "-nnk"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            lspci_info = parse_lspci_output(proc.stdout)
+    except Exception:
+        pass
+
+    vram_mb = 0
+    sys_vendor = ""
+    drm_root = Path("/sys/class/drm")
+    if drm_root.exists():
+        for card_dir in sorted(drm_root.glob("card[0-9]*")):
+            dev_dir = card_dir / "device"
+            if not dev_dir.exists():
+                continue
+            vram_file = dev_dir / "mem_info_vram_total"
+            if vram_file.exists():
+                try:
+                    vram_bytes = int(vram_file.read_text(encoding="utf-8").strip())
+                    vram_mb = max(vram_mb, vram_bytes // (1024 * 1024))
+                except Exception:
+                    pass
+            vendor_file = dev_dir / "vendor"
+            if vendor_file.exists():
+                raw_vendor = vendor_file.read_text(encoding="utf-8").strip().lower()
+                if raw_vendor == "0x10de":
+                    sys_vendor = "NVIDIA"
+                elif raw_vendor == "0x1002":
+                    sys_vendor = "AMD"
+                elif raw_vendor == "0x8086":
+                    sys_vendor = "Intel"
+
+    if lspci_info is not None:
+        return build_gpu_info(
+            model=lspci_info.model,
+            vendor=sys_vendor or lspci_info.vendor,
+            vram_mb=vram_mb or lspci_info.vram_mb,
+            driver_version=lspci_info.driver_version,
+            detection_source="lspci+sysfs" if vram_mb else "lspci",
+        )
+    if sys_vendor:
+        return build_gpu_info(
+            model=f"{sys_vendor} GPU",
+            vendor=sys_vendor,
+            vram_mb=vram_mb,
+            driver_version="Kernel/Mesa",
+            detection_source="sysfs",
+        )
+    return None
+
+
+def detect_gpu(platform_override: str | None = None) -> GPUInfo:
+    """Detect the primary discrete GPU across Windows and Linux."""
+    plat = (platform_override or sys.platform).lower()
+
+    for probe in (_probe_pynvml, _probe_nvidia_smi):
+        result = probe()
+        if result is not None:
+            return result
+
+    if plat.startswith("win"):
+        wmi_result = _probe_windows_wmi()
+        if wmi_result is not None:
+            return wmi_result
+    else:
+        linux_result = _probe_linux_sysfs_and_lspci()
+        if linux_result is not None:
+            return linux_result
+
+    return build_gpu_info(
+        model="GPU Genérica / Não Detectada",
+        vendor="Unknown",
+        vram_mb=0,
+        driver_version="N/A",
+        detection_source="fallback",
+    )
+
+
+def detect_system_graphics_status(
+    platform_override: str | None = None,
+    gpu: GPUInfo | None = None,
+) -> SystemGraphicsStatus:
+    """Inspect Windows HAGS registry flag or Linux Vulkan/NVAPI readiness."""
+    plat = (platform_override or sys.platform).lower()
+    gpu_info = gpu or detect_gpu(platform_override=plat)
+
+    if plat.startswith("win"):
+        hags_enabled: bool | None = None
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            key_path = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+                val, _ = winreg.QueryValueEx(key, "HwSchMode")
+                hags_enabled = int(val) == 2
+        except Exception:
+            hags_enabled = None
+
+        if hags_enabled is True:
+            summary = "HAGS: Ativo (HwSchMode=2)"
+        elif hags_enabled is False:
+            summary = "HAGS: Desativado (recomendado ativar para FG)"
+        else:
+            summary = "HAGS: Status indisponível"
+
+        return SystemGraphicsStatus(
+            platform="windows",
+            hags_enabled=hags_enabled,
+            vulkan_icd_count=0,
+            nvapi_ready=gpu_info.supports_dlss_sr,
+            summary=summary,
+        )
+
+    # Linux / CachyOS
+    icd_dir = Path("/usr/share/vulkan/icd.d")
+    icds = list(icd_dir.glob("*.json")) if icd_dir.exists() else []
+    nv_icd = any("nvidia" in p.name.lower() for p in icds)
+    nvapi_ready = nv_icd or gpu_info.vendor.upper() == "NVIDIA"
+    summary = (
+        f"Vulkan ICDs: {len(icds)} | NVAPI/Proton: {'Pronto' if nvapi_ready else 'Modo OptiScaler'}"
+    )
+    return SystemGraphicsStatus(
+        platform="linux",
+        hags_enabled=None,
+        vulkan_icd_count=len(icds),
+        nvapi_ready=nvapi_ready,
+        summary=summary,
+    )
