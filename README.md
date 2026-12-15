@@ -17,7 +17,7 @@ UniversalUpscaleStudio/
 │   ├── paths.py                   # Diretórios graváveis (%LocalAppData% no Windows, XDG no Linux)
 │   ├── gpu_detector.py            # Detecção automática (pynvml, nvidia-smi, WMI, lspci/sysfs) + HAGS/Vulkan
 │   ├── presets_catalog.py         # Catálogo técnico DLSS SR, RR e FG + recomendações dinâmicas por GPU
-│   ├── security.py                # Escudo Anti-Cheat (EAC, BattlEye, Vanguard, FACEIT, RICOCHET, XIGNCODE3)
+│   ├── security.py                # Escudo Anti-Cheat (EAC, BattlEye, Vanguard, FACEIT, RICOCHET, XIGNCODE3, ACE, NC Guard, GameGuard, VAC)
 │   ├── scanner.py                 # Scanner multi-lojas (Steam, Epic, GOG, Xbox, Heroic, Lutris) + pastas customizadas
 │   ├── backup.py                  # Snapshot transacional com SHA-256 + Restauração em 1 clique
 │   └── override_engine.py         # Motor Windows (DRS/NVAPI + DLLs) e Linux (Proton/DXVK-NVAPI + Heroic/Lutris)
@@ -120,5 +120,5 @@ O pacote instala o aplicativo em `/opt/universal-upscale-studio/`, cria o comand
 ---
 
 ## Segurança e Escudo Anti-Cheat
-- O escudo procura assinaturas locais de **EasyAntiCheat**, **BattlEye**, **Vanguard**, **FACEIT**, **RICOCHET** e **XIGNCODE3** e repete a inspeção antes de gravar. Jogos com assinaturas detectadas ou diretórios inacessíveis são bloqueados.
+- O escudo procura nomes exatos de arquivos e pastas de **EasyAntiCheat**, **BattlEye**, **Vanguard**, **FACEIT**, **RICOCHET**, **XIGNCODE3**, **Anti-Cheat Expert (ACE)**, **NC Guard** e **nProtect GameGuard** (nomes de assets que só contêm essas palavras não bloqueiam o jogo) e repete a inspeção antes de gravar. Títulos cujo anti-cheat não deixa arquivos na pasta, como os jogos VAC da Valve (CS2, Dota 2, TF2, Deadlock) e Where Winds Meet, são bloqueados pelo appid da Steam. Jogos com assinaturas detectadas ou diretórios inacessíveis são bloqueados.
 - Antes de modificar arquivos, o aplicativo grava um manifesto com os hashes SHA-256 em `backups/<game_id>/manifest.json`. A restauração verifica o backup antes de sobrescrever arquivos.

@@ -16,7 +16,7 @@ from typing import Any
 
 from core.backup import atomic_write
 from core.paths import AppPaths
-from core.security import AntiCheatReport, scan_anti_cheat
+from core.security import AntiCheatReport, merge_reports, scan_anti_cheat, store_anti_cheat
 
 UPSCALER_DLL_NAMES: dict[str, str] = {
     "nvngx_dlss.dll": "DLSS SR",
@@ -42,7 +42,20 @@ _IGNORED_EXE_TOKENS = (
     "report",
     "helper",
     "cefprocess",
+    "installer",
+    "setup",
+    "vconsole",
+    "webview",
+    "anticheat",
+    "ace-service",
+    "ace-setup",
+    "sguard",
+    "tqmcenter",
 )
+
+
+def _name_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.casefold())
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +167,7 @@ def find_primary_executable(game_dir: Path, max_depth: int = 3) -> Path | None:
         return None
 
     candidates: list[tuple[int, Path]] = []
+    folder_key = _name_key(game_dir.name)
     for root, dirs, files in os.walk(game_dir):
         root_path = Path(root)
         depth = len(root_path.relative_to(game_dir).parts)
@@ -171,6 +185,12 @@ def find_primary_executable(game_dir: Path, max_depth: int = 3) -> Path | None:
             except OSError:
                 size_mb = 0
             score = size_mb + (10 if depth == 0 else 0)
+            # Unreal Engine runs the "-Shipping" binary; the root exe is only a bootstrapper
+            if "-shipping" in low:
+                score += 1000
+            stem = _name_key(Path(fname).stem)
+            if len(stem) >= 3 and (stem in folder_key or folder_key.startswith(stem)):
+                score += 50
             candidates.append((score, full))
 
     if not candidates:
@@ -382,15 +402,12 @@ def scan_xbox_gamepass_windows() -> list[GameEntry]:
         for entry in entries:
             if not entry.is_dir():
                 continue
+            # Every installed Game Pass title has a Content folder; GameSave and other
+            # service folders do not.
             content_dir = entry / "Content"
-            target_dir = content_dir if content_dir.exists() else entry
-            games.append(
-                _build_game_entry(
-                    name=entry.name,
-                    source="Xbox",
-                    install_dir=target_dir,
-                )
-            )
+            if not content_dir.is_dir():
+                continue
+            games.append(_build_game_entry(name=entry.name, source="Xbox", install_dir=content_dir))
     return games
 
 
@@ -577,7 +594,7 @@ def _build_game_entry(
     if exe is None or not exe.is_relative_to(resolved_dir):
         exe = find_primary_executable(resolved_dir)
     dlls = find_upscaler_dlls(resolved_dir)
-    ac_report = scan_anti_cheat(resolved_dir)
+    ac_report = merge_reports(scan_anti_cheat(resolved_dir), store_anti_cheat(source, store_app_id))
     return GameEntry(
         game_id=make_game_id(source, resolved_dir),
         name=name,

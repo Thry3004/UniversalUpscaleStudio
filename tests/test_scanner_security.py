@@ -7,6 +7,7 @@ from pathlib import Path
 
 from core.scanner import (
     UserConfigManager,
+    find_primary_executable,
     parse_vdf,
     read_pe_file_version,
     scan_custom_folder,
@@ -16,7 +17,7 @@ from core.scanner import (
     scan_single_executable,
     scan_steam_libraries,
 )
-from core.security import scan_anti_cheat
+from core.security import scan_anti_cheat, store_anti_cheat
 
 
 def _create_fake_pe_with_version(path: Path, major: int, minor: int, patch: int, build: int) -> None:
@@ -191,3 +192,50 @@ def test_heroic_sideload_omits_invalid_manifests(tmp_path: Path) -> None:
     games = scan_heroic_linux(heroic)
     assert [entry.name for entry in games] == ["Sideloaded"]
     assert games[0].executable == game / "game.exe"
+
+
+def test_anti_cheat_ignores_asset_names_and_detects_ace_and_ncguard(tmp_path: Path) -> None:
+    assets = tmp_path / "assets_game" / "sprites" / "a" / "b" / "c" / "d"
+    assets.mkdir(parents=True)
+    for name in ("a_Flag1a_VanguardCayde.png", "vanguardcapdrop.ao.bundle.bin", "ricochet_fx.png", "faceitem.dds"):
+        (assets / name).write_bytes(b"")
+    assert not scan_anti_cheat(tmp_path / "assets_game").detected
+
+    ace = tmp_path / "ace_game" / "Game" / "Binaries" / "Win64" / "AntiCheatExpert"
+    ace.mkdir(parents=True)
+    (ace / "ACE-Service64.exe").write_bytes(b"MZ")
+    assert scan_anti_cheat(tmp_path / "ace_game").systems == ("Anti-Cheat Expert (ACE)",)
+
+    nc = tmp_path / "nc_game" / "Game" / "Plugins" / "NCGuardSDK"
+    nc.mkdir(parents=True)
+    assert scan_anti_cheat(tmp_path / "nc_game").systems == ("NC Guard",)
+
+
+def test_store_anti_cheat_blocks_vac_titles(tmp_path: Path) -> None:
+    assert store_anti_cheat("Steam", "730").systems == ("VAC",)
+    assert not store_anti_cheat("Steam", "292030").detected
+
+    steamapps = tmp_path / "Steam" / "steamapps"
+    (steamapps / "common" / "Counter-Strike Global Offensive" / "game").mkdir(parents=True)
+    (steamapps / "appmanifest_730.acf").write_text(
+        '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"Counter-Strike 2"\n'
+        '\t"installdir"\t\t"Counter-Strike Global Offensive"\n}\n',
+        encoding="utf-8",
+    )
+    games = scan_steam_libraries([tmp_path / "Steam"])
+    assert len(games) == 1 and games[0].anti_cheat.systems == ("VAC",)
+
+
+def test_primary_executable_prefers_game_binary(tmp_path: Path) -> None:
+    source2 = tmp_path / "Deadlock" / "game" / "bin" / "win64"
+    source2.mkdir(parents=True)
+    (source2 / "deadlock.exe").write_bytes(b"MZ" * 1000)
+    (source2 / "vconsole2.exe").write_bytes(b"MZ" * 4_000_000)
+    assert find_primary_executable(tmp_path / "Deadlock").name == "deadlock.exe"
+
+    ue = tmp_path / "TheDivision"
+    (ue / "TheDivision" / "Binaries" / "Win64").mkdir(parents=True)
+    (ue / "TheDivision.exe").write_bytes(b"MZ")
+    (ue / "UbisoftConnectInstaller.exe").write_bytes(b"MZ" * 4_000_000)
+    (ue / "TheDivision" / "Binaries" / "Win64" / "TheDivision-Win64-Shipping.exe").write_bytes(b"MZ")
+    assert find_primary_executable(ue).name == "TheDivision-Win64-Shipping.exe"
