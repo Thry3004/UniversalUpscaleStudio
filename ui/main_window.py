@@ -1,0 +1,482 @@
+"""Main PySide6 window for Universal Upscale & FrameGen Studio."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.backup import BackupManager
+from core.gpu_detector import (
+    GPUInfo,
+    SystemGraphicsStatus,
+    detect_gpu,
+    detect_system_graphics_status,
+)
+from core.override_engine import (
+    OverrideEngine,
+    OverrideSelection,
+    apply_to_heroic_config,
+    apply_to_lutris_config,
+    generate_proton_env_vars,
+    generate_proton_launch_command,
+)
+from core.paths import AppPaths, ensure_directories, get_app_paths
+from core.presets_catalog import (
+    DLSS_SR_PRESETS,
+    FRAME_GENERATION_PRESETS,
+    RAY_RECONSTRUCTION_PRESETS,
+    PresetItem,
+    get_preset,
+    get_recommended_profile,
+)
+from core.scanner import GameEntry, GameLibraryScanner, UserConfigManager
+from ui.widgets import (
+    GPUBadgeWidget,
+    LiveInspectorCard,
+    ProtonLaunchBox,
+    SystemStatusBadgeWidget,
+)
+
+
+class MainWindow(QMainWindow):
+    """Primary desktop window for game scanning, live preset inspection, and override execution."""
+
+    def __init__(
+        self,
+        paths: AppPaths | None = None,
+        gpu_info: GPUInfo | None = None,
+        system_status: SystemGraphicsStatus | None = None,
+        platform_override: str | None = None,
+        auto_scan: bool = True,
+    ) -> None:
+        super().__init__()
+        self.platform = (platform_override or sys.platform).lower()
+        self.paths = ensure_directories(paths or get_app_paths(platform_override=self.platform))
+        self.gpu = gpu_info or detect_gpu(platform_override=self.platform)
+        self.system_status = system_status or detect_system_graphics_status(
+            platform_override=self.platform, gpu=self.gpu
+        )
+
+        self.config_manager = UserConfigManager(self.paths.config_file)
+        self.backup_manager = BackupManager(self.paths.backups_dir)
+        self.scanner = GameLibraryScanner(self.paths, self.config_manager)
+        self.engine = OverrideEngine(
+            self.paths, self.backup_manager, self.config_manager, platform_override=self.platform
+        )
+
+        self.games: list[GameEntry] = []
+        self.filtered_games: list[GameEntry] = []
+        self.selected_game: GameEntry | None = None
+
+        self.setWindowTitle("Universal Upscale & FrameGen Studio")
+        self.resize(1340, 820)
+        self._build_ui()
+        self._populate_dropdowns()
+        self._apply_recommended_to_dropdowns()
+        self._update_inspector(focus_category="dlss_sr")
+
+        if auto_scan:
+            self.refresh_library()
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_layout = QVBoxLayout(central)
+        root_layout.setContentsMargins(12, 12, 12, 12)
+        root_layout.setSpacing(10)
+
+        # Top Bar
+        top_bar = QFrame()
+        top_bar.setObjectName("TopBar")
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(12, 10, 12, 10)
+        top_layout.setSpacing(10)
+
+        self.gpu_badge = GPUBadgeWidget(self.gpu)
+        self.status_badge = SystemStatusBadgeWidget(self.system_status)
+
+        self.add_folder_btn = QPushButton("Adicionar Pasta...")
+        self.add_folder_btn.clicked.connect(self._on_add_folder)
+
+        self.add_exe_btn = QPushButton("Adicionar .exe...")
+        self.add_exe_btn.clicked.connect(self._on_add_executable)
+
+        self.rescan_btn = QPushButton("Re-escanear")
+        self.rescan_btn.clicked.connect(self.refresh_library)
+
+        self.open_mods_btn = QPushButton("Abrir mods_repo")
+        self.open_mods_btn.clicked.connect(self._on_open_mods_repo)
+
+        top_layout.addWidget(self.gpu_badge)
+        top_layout.addWidget(self.status_badge)
+        top_layout.addStretch()
+        top_layout.addWidget(self.add_folder_btn)
+        top_layout.addWidget(self.add_exe_btn)
+        top_layout.addWidget(self.rescan_btn)
+        top_layout.addWidget(self.open_mods_btn)
+        root_layout.addWidget(top_bar)
+
+        # Main Splitter
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        root_layout.addWidget(splitter, 1)
+
+        # Left Panel: Search + Games Table
+        left_panel = QFrame()
+        left_panel.setObjectName("PanelCard")
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(12, 12, 12, 12)
+        left_layout.setSpacing(8)
+
+        left_header = QHBoxLayout()
+        lib_title = QLabel("Biblioteca de Jogos Detectados")
+        lib_title.setObjectName("SectionTitle")
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Filtrar jogos por nome ou loja...")
+        self.search_input.textChanged.connect(self._filter_games_table)
+        left_header.addWidget(lib_title)
+        left_header.addStretch()
+        left_header.addWidget(self.search_input, 1)
+        left_layout.addLayout(left_header)
+
+        self.games_table = QTableWidget(0, 5)
+        self.games_table.setHorizontalHeaderLabels(
+            ["Nome", "Origem", "DLLs Detectadas", "Anti-Cheat", "Perfil Aplicado"]
+        )
+        self.games_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.games_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.games_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.games_table.setAlternatingRowColors(True)
+        self.games_table.verticalHeader().setVisible(False)
+        header = self.games_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.games_table.itemSelectionChanged.connect(self._on_game_selected)
+        left_layout.addWidget(self.games_table, 1)
+        splitter.addWidget(left_panel)
+
+        # Right Panel: Dropdowns, Live Inspector, Proton Command, Actions, Logs
+        right_panel = QFrame()
+        right_panel.setObjectName("PanelCard")
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(14, 12, 14, 12)
+        right_layout.setSpacing(10)
+
+        sel_header = QHBoxLayout()
+        self.selected_game_label = QLabel("Nenhum jogo selecionado")
+        self.selected_game_label.setObjectName("TitleLabel")
+        self.recommend_btn = QPushButton("Aplicar Recomendado p/ GPU")
+        self.recommend_btn.clicked.connect(self._apply_recommended_to_dropdowns)
+        sel_header.addWidget(self.selected_game_label, 1)
+        sel_header.addWidget(self.recommend_btn)
+        right_layout.addLayout(sel_header)
+
+        self.selected_path_label = QLabel("Selecione um jogo na tabela à esquerda para configurar.")
+        self.selected_path_label.setObjectName("MutedLabel")
+        right_layout.addWidget(self.selected_path_label)
+
+        # 3 Dropdowns
+        right_layout.addWidget(QLabel("1. Modelo DLSS Super Resolution"))
+        self.dlss_sr_combo = QComboBox()
+        self.dlss_sr_combo.currentIndexChanged.connect(lambda: self._on_dropdown_changed("dlss_sr"))
+        right_layout.addWidget(self.dlss_sr_combo)
+
+        right_layout.addWidget(QLabel("2. Frame Generation"))
+        self.frame_gen_combo = QComboBox()
+        self.frame_gen_combo.currentIndexChanged.connect(lambda: self._on_dropdown_changed("frame_gen"))
+        right_layout.addWidget(self.frame_gen_combo)
+
+        right_layout.addWidget(QLabel("3. Modelo Ray Reconstruction (Ray Tracing)"))
+        self.ray_recon_combo = QComboBox()
+        self.ray_recon_combo.currentIndexChanged.connect(lambda: self._on_dropdown_changed("ray_recon"))
+        right_layout.addWidget(self.ray_recon_combo)
+
+        # Live Inspector
+        self.inspector_card = LiveInspectorCard()
+        right_layout.addWidget(self.inspector_card)
+
+        # Proton Launch Box (visible on Linux)
+        self.proton_box = ProtonLaunchBox()
+        self.proton_box.apply_launcher_requested.connect(self._on_apply_heroic_lutris)
+        self.proton_box.setVisible(not self.platform.startswith("win"))
+        right_layout.addWidget(self.proton_box)
+
+        # Action Controls
+        action_row = QHBoxLayout()
+        self.dry_run_checkbox = QCheckBox("Modo Simulação (Dry-Run)")
+        self.apply_btn = QPushButton("Aplicar Configuração")
+        self.apply_btn.setObjectName("PrimaryButton")
+        self.apply_btn.clicked.connect(self._on_apply_clicked)
+
+        self.restore_btn = QPushButton("Restaurar Original")
+        self.restore_btn.setObjectName("DangerButton")
+        self.restore_btn.clicked.connect(self._on_restore_clicked)
+
+        action_row.addWidget(self.dry_run_checkbox)
+        action_row.addStretch()
+        action_row.addWidget(self.restore_btn)
+        action_row.addWidget(self.apply_btn)
+        right_layout.addLayout(action_row)
+
+        # Log Console
+        log_title = QLabel("Console de Logs")
+        log_title.setObjectName("MutedLabel")
+        right_layout.addWidget(log_title)
+        self.log_console = QPlainTextEdit()
+        self.log_console.setReadOnly(True)
+        self.log_console.setMaximumHeight(140)
+        self.log_console.setStyleSheet("font-family: 'JetBrains Mono', 'Consolas', monospace; font-size: 12px;")
+        right_layout.addWidget(self.log_console)
+
+        splitter.addWidget(right_panel)
+        splitter.setSizes([640, 680])
+
+    def _populate_dropdowns(self) -> None:
+        self.dlss_sr_combo.blockSignals(True)
+        self.frame_gen_combo.blockSignals(True)
+        self.ray_recon_combo.blockSignals(True)
+
+        for preset in DLSS_SR_PRESETS:
+            self.dlss_sr_combo.addItem(preset.nome, preset.id)
+        for preset in FRAME_GENERATION_PRESETS:
+            self.frame_gen_combo.addItem(preset.nome, preset.id)
+        for preset in RAY_RECONSTRUCTION_PRESETS:
+            self.ray_recon_combo.addItem(preset.nome, preset.id)
+
+        self.dlss_sr_combo.blockSignals(False)
+        self.frame_gen_combo.blockSignals(False)
+        self.ray_recon_combo.blockSignals(False)
+
+    def _apply_recommended_to_dropdowns(self) -> None:
+        rec = get_recommended_profile(self.gpu.tier)
+        self._set_combo_by_data(self.dlss_sr_combo, rec["dlss_sr"])
+        self._set_combo_by_data(self.frame_gen_combo, rec["frame_gen"])
+        self._set_combo_by_data(self.ray_recon_combo, rec["ray_recon"])
+        self._update_inspector(focus_category="dlss_sr")
+
+    @staticmethod
+    def _set_combo_by_data(combo: QComboBox, value: str) -> None:
+        idx = combo.findData(value)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+    def current_selection(self) -> OverrideSelection:
+        return OverrideSelection(
+            dlss_sr_preset=str(self.dlss_sr_combo.currentData() or "default"),
+            frame_gen_mode=str(self.frame_gen_combo.currentData() or "none"),
+            ray_recon_preset=str(self.ray_recon_combo.currentData() or "default"),
+        )
+
+    def _on_dropdown_changed(self, focus_category: str) -> None:
+        self._update_inspector(focus_category=focus_category)
+
+    def _update_inspector(self, focus_category: str) -> None:
+        sel = self.current_selection()
+        sr = get_preset("dlss_sr", sel.dlss_sr_preset)
+        fg = get_preset("frame_gen", sel.frame_gen_mode)
+        rr = get_preset("ray_recon", sel.ray_recon_preset)
+
+        focused_map: dict[str, PresetItem] = {
+            "dlss_sr": sr,
+            "frame_gen": fg,
+            "ray_recon": rr,
+        }
+        self.inspector_card.update_inspection(focused_map[focus_category], self.gpu, (sr, fg, rr))
+
+        if not self.platform.startswith("win"):
+            cmd = generate_proton_launch_command(sel, self.gpu)
+            allow_apply = bool(
+                self.selected_game and self.selected_game.source in ("Heroic", "Lutris")
+            )
+            self.proton_box.set_command(cmd, allow_launcher_apply=allow_apply)
+
+    def refresh_library(self) -> None:
+        self.games = self.scanner.scan_all(platform_override=self.platform)
+        self._filter_games_table()
+        self.log(f"Varredura concluída: {len(self.games)} jogo(s) encontrado(s).")
+
+    def set_games_for_testing(self, games: list[GameEntry]) -> None:
+        self.games = games
+        self._filter_games_table()
+
+    def _filter_games_table(self) -> None:
+        query = self.search_input.text().strip().lower()
+        self.filtered_games = [
+            g for g in self.games if not query or query in g.name.lower() or query in g.source.lower()
+        ]
+        self.games_table.setRowCount(len(self.filtered_games))
+
+        for row, game in enumerate(self.filtered_games):
+            name_item = QTableWidgetItem(game.name)
+            src_item = QTableWidgetItem(game.source)
+            dll_item = QTableWidgetItem(game.dll_summary)
+
+            if game.anti_cheat.detected:
+                ac_item = QTableWidgetItem("BLOQUEADO (Anti-Cheat)")
+                ac_item.setBackground(QColor("#561c22"))
+                ac_item.setForeground(QColor("#ffa198"))
+            else:
+                ac_item = QTableWidgetItem("Seguro")
+                ac_item.setForeground(QColor("#56d364"))
+
+            if game.applied_profile:
+                prof_txt = (
+                    f"SR:{game.applied_profile.get('dlss_sr', '?')} "
+                    f"FG:{game.applied_profile.get('frame_gen', '?')} "
+                    f"RR:{game.applied_profile.get('ray_recon', '?')}"
+                )
+            else:
+                prof_txt = "Original"
+            prof_item = QTableWidgetItem(prof_txt)
+
+            self.games_table.setItem(row, 0, name_item)
+            self.games_table.setItem(row, 1, src_item)
+            self.games_table.setItem(row, 2, dll_item)
+            self.games_table.setItem(row, 3, ac_item)
+            self.games_table.setItem(row, 4, prof_item)
+
+    def _on_game_selected(self) -> None:
+        rows = self.games_table.selectionModel().selectedRows()
+        if not rows:
+            self.selected_game = None
+            return
+        idx = rows[0].row()
+        if idx < 0 or idx >= len(self.filtered_games):
+            return
+        game = self.filtered_games[idx]
+        self.selected_game = game
+        self.selected_game_label.setText(f"{game.name} ({game.source})")
+        self.selected_path_label.setText(str(game.install_dir))
+
+        if game.anti_cheat.detected:
+            self.apply_btn.setEnabled(False)
+            self.restore_btn.setEnabled(False)
+            self.log(f"[Escudo Anti-Cheat] '{game.name}' bloqueado: {', '.join(game.anti_cheat.systems)}")
+        else:
+            self.apply_btn.setEnabled(True)
+            self.restore_btn.setEnabled(self.backup_manager.has_backup(game.game_id))
+
+        if game.applied_profile:
+            self._set_combo_by_data(self.dlss_sr_combo, game.applied_profile.get("dlss_sr", "default"))
+            self._set_combo_by_data(self.frame_gen_combo, game.applied_profile.get("frame_gen", "none"))
+            self._set_combo_by_data(self.ray_recon_combo, game.applied_profile.get("ray_recon", "default"))
+
+        self._update_inspector(focus_category="dlss_sr")
+
+    def _on_add_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Selecionar Pasta de Jogos")
+        if folder:
+            self.config_manager.add_custom_folder(Path(folder))
+            self.log(f"Pasta adicionada: {folder}")
+            self.refresh_library()
+
+    def _on_add_executable(self) -> None:
+        exe_file, _ = QFileDialog.getOpenFileName(
+            self, "Selecionar Executável do Jogo", "", "Executáveis (*.exe);;Todos (*)"
+        )
+        if exe_file:
+            self.config_manager.add_custom_executable(Path(exe_file))
+            self.log(f"Executável adicionado: {exe_file}")
+            self.refresh_library()
+
+    def _on_open_mods_repo(self) -> None:
+        target = self.paths.mods_repo_dir
+        target.mkdir(parents=True, exist_ok=True)
+        if sys.platform.startswith("win"):
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        self.log(f"Pasta mods_repo aberta: {target}")
+
+    def _on_apply_clicked(self) -> None:
+        if self.selected_game is None:
+            self.log("Selecione um jogo antes de aplicar a configuração.")
+            return
+        dry_run = self.dry_run_checkbox.isChecked()
+        res = self.engine.apply_override(
+            self.selected_game, self.current_selection(), self.gpu, dry_run=dry_run
+        )
+        if not res.success:
+            self.log(f"ERRO: {res.error}")
+            if not dry_run:
+                QMessageBox.warning(self, "Operação Bloqueada", res.error)
+            return
+
+        for action in res.actions:
+            self.log(action)
+        for warning in res.warnings:
+            self.log(f"AVISO: {warning}")
+
+        if not dry_run:
+            self._filter_games_table()
+            self.restore_btn.setEnabled(self.backup_manager.has_backup(self.selected_game.game_id))
+
+    def _on_restore_clicked(self) -> None:
+        if self.selected_game is None:
+            return
+        dry_run = self.dry_run_checkbox.isChecked()
+        res = self.engine.restore_game(self.selected_game, dry_run=dry_run)
+        if res.success:
+            for action in res.actions:
+                self.log(action)
+            if not dry_run:
+                self._filter_games_table()
+                self.restore_btn.setEnabled(False)
+        else:
+            self.log(f"ERRO ao restaurar: {res.error}")
+
+    def _on_apply_heroic_lutris(self) -> None:
+        if self.selected_game is None:
+            return
+        dry_run = self.dry_run_checkbox.isChecked()
+        env_vars = generate_proton_env_vars(self.current_selection(), self.gpu)
+        meta = self.selected_game.store_metadata
+        if self.selected_game.source == "Heroic" and self.selected_game.store_app_id:
+            cfg_dir = Path(meta.get("heroic_config_dir", str(Path.home() / ".config" / "heroic")))
+            updated = apply_to_heroic_config(
+                cfg_dir, self.selected_game.store_app_id, env_vars, dry_run=dry_run
+            )
+            self.log(
+                f"Heroic atualizado: {updated}"
+                if updated
+                else "Arquivo GamesConfig do Heroic não encontrado para este jogo."
+            )
+        elif self.selected_game.source == "Lutris" and meta.get("lutris_yaml"):
+            updated = apply_to_lutris_config(Path(meta["lutris_yaml"]), env_vars, dry_run=dry_run)
+            self.log(
+                f"Lutris atualizado: {updated}"
+                if updated
+                else "Arquivo YAML do Lutris não encontrado para este jogo."
+            )
+
+    def log(self, message: str) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.log_console.appendPlainText(f"[{stamp}] {message}")

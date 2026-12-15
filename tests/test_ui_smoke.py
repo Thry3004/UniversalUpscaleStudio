@@ -1,0 +1,83 @@
+"""Headless PySide6 smoke tests for MainWindow, Live Inspector, Anti-Cheat UI lock, and Dry-Run."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+
+from core.gpu_detector import build_gpu_info
+from core.paths import get_app_paths
+from core.scanner import GameEntry
+from core.security import AntiCheatReport
+from ui.main_window import MainWindow
+
+
+def _get_qapp() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    assert isinstance(app, QApplication)
+    return app
+
+
+def test_main_window_live_inspector_anticheat_and_dry_run(tmp_path: Path) -> None:
+    _get_qapp()
+    env = {"LOCALAPPDATA": str(tmp_path / "local"), "XDG_CONFIG_HOME": str(tmp_path / "cfg"), "XDG_DATA_HOME": str(tmp_path / "data")}
+    paths = get_app_paths(platform_override="win32", env_override=env)
+    gpu = build_gpu_info("NVIDIA GeForce RTX 3060", "NVIDIA", 12288, "621.47", "test")
+
+    win = MainWindow(paths=paths, gpu_info=gpu, platform_override="win32", auto_scan=False)
+    clean_dir = tmp_path / "Witcher3"
+    clean_dir.mkdir()
+    ac_dir = tmp_path / "Valorant"
+    ac_dir.mkdir()
+
+    games = [
+        GameEntry(game_id="w3", name="The Witcher 3", source="Steam", install_dir=clean_dir),
+        GameEntry(
+            game_id="val",
+            name="Valorant",
+            source="Pasta Custom",
+            install_dir=ac_dir,
+            anti_cheat=AntiCheatReport(detected=True, systems=("Vanguard",)),
+        ),
+    ]
+    win.set_games_for_testing(games)
+    assert win.games_table.rowCount() == 2
+
+    # Dropdown changes update Live Inspector
+    win.dlss_sr_combo.setCurrentIndex(win.dlss_sr_combo.findData("M"))
+    assert "Preset M" in win.inspector_card.title_label.text()
+
+    win.frame_gen_combo.setCurrentIndex(win.frame_gen_combo.findData("fsr31_optiscaler"))
+    assert "OptiScaler" in win.inspector_card.title_label.text()
+
+    # Selecting Anti-Cheat game disables Apply button
+    win.games_table.selectRow(1)
+    assert win.apply_btn.isEnabled() is False
+
+    # Selecting clean game + Dry-Run executes safely
+    win.games_table.selectRow(0)
+    assert win.apply_btn.isEnabled() is True
+    win.dry_run_checkbox.setChecked(True)
+    win._on_apply_clicked()
+    assert "[DRY-RUN]" in win.log_console.toPlainText()
+    win.close()
+
+
+def test_cli_diagnostics_flag() -> None:
+    proc = subprocess.run(
+        [sys.executable, "main.py", "--diagnostics"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0
+    data = json.loads(proc.stdout)
+    assert "gpu" in data and "paths" in data and "system" in data
