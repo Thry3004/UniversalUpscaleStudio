@@ -51,14 +51,19 @@ Por questões de licença, este repositório **não distribui** DLLs proprietár
 ```
 mods_repo/
 ├── OptiScaler/               # release do OptiScaler extraída inteira (precisa de OptiScaler.dll)
-├── dlssg-to-fsr3/            # dlssg_to_fsr3_amd_is_better.dll + version.dll (ou winhttp.dll / dbghelp.dll)
-└── nvidiaProfileInspector/   # nvidiaProfileInspector.exe (Windows: aplica o perfil DLSS no driver)
+└── dlssg-to-fsr3/            # release Universal, inteira ou com uma variante de DLL
 ```
 
-- **OptiScaler**: [GitHub - optiscaler/OptiScaler](https://github.com/optiscaler/OptiScaler/releases). Todos os arquivos são copiados ao lado do `.exe` do jogo e `OptiScaler.dll` é renomeado para `dxgi.dll` (ajustável via `"optiscaler_proxy"` no `config.json`). O `OptiScaler.ini` da release é usado como modelo e só as chaves de upscaler, FG e presets são alteradas.
-- **dlssg-to-fsr3 (Nukem9)**: [GitHub - Nukem9/dlssg-to-fsr3](https://github.com/Nukem9/dlssg-to-fsr3/releases) / [Nexus Mods](https://www.nexusmods.com/site/mods/738). Instalação "Universal"; só funciona em jogos que já têm DLSS Frame Generation.
-- **NVIDIA Profile Inspector** (Windows): [GitHub - Orbmu2k/nvidiaProfileInspector](https://github.com/Orbmu2k/nvidiaProfileInspector/releases). Sem ele, o perfil `.nip` é gerado em `config/profiles/` mas precisa ser importado manualmente.
-- **NVIDIA DLSS / DLSSD / DLSSG DLLs**: [TechPowerUp DLSS Downloads](https://www.techpowerup.com/download/nvidia-dlss-dll/)
+- O OptiScaler usa o INI da release como modelo. Os arquivos de execução vão para a pasta do executável, com `OptiScaler.dll` renomeado para `dxgi.dll` por padrão. A opção `optiscaler_proxy` no `config.json` permite escolher outro nome compatível. A disponibilidade de Frame Generation depende do jogo, da API e da versão do OptiScaler. [Releases do OptiScaler](https://github.com/optiscaler/OptiScaler/releases) · [Opções de Frame Generation](https://github.com/optiscaler/OptiScaler/wiki/Frame-Generation-Options)
+- O dlssg-to-fsr3 usa uma variante de DLL da edição Universal. O aplicativo reconhece as subpastas `dll_version`, `dll_winhttp` e `dll_dbghelp`, ou as duas DLLs da variante diretamente em `dlssg-to-fsr3/`. O jogo precisa oferecer DLSS Frame Generation. [Releases do dlssg-to-fsr3](https://github.com/Nukem9/dlssg-to-fsr3/releases)
+
+### Aplicar e restaurar
+
+No Windows, os perfis de driver são gravados via NVAPI. O backup armazena os valores anteriores das opções alteradas. Snapshots feitos por versões antigas guardavam só os identificadores dessas opções. Ao restaurar um deles, o aplicativo avisa que as opções antigas do driver precisam ser conferidas manualmente. [Referência NVIDIA DRS](https://docs.nvidia.com/nvapi/group__drsapi.html)
+
+No Linux, **Copiar Comando de Inicialização** gera as opções do Steam. Aplique-as no Steam e remova-as manualmente ao restaurar. **Aplicar no Heroic/Lutris** configura o launcher e inclui seu arquivo no backup. Se o arquivo for editado posteriormente, a restauração preserva as edições e informa onde está o backup original. [DXVK-NVAPI](https://github.com/jp7677/dxvk-nvapi/wiki/Passing-driver-settings)
+
+**Sem override de Frame Generation** mantém a escolha nativa do jogo. Desative Frame Generation no menu do jogo para rodar sem interpolação.
 
 ---
 
@@ -68,6 +73,7 @@ mods_repo/
 - Python **3.10+** (testado em Python 3.12)
 - `PySide6 >= 6.6.0`
 - `nvidia-ml-py >= 12.535.0`
+- `ruamel.yaml >= 0.18.6` e inferior a `0.20`
 
 ### Instalação e Execução
 
@@ -114,5 +120,5 @@ O pacote instala o aplicativo em `/opt/universal-upscale-studio/`, cria o comand
 ---
 
 ## Segurança e Escudo Anti-Cheat
-- Jogos com **EasyAntiCheat**, **BattlEye**, **Vanguard**, **FACEIT**, **RICOCHET** ou **XIGNCODE3** recebem o badge vermelho **`BLOQUEADO (Anti-Cheat)`** e têm qualquer modificação impedida.
-- Antes de modificar qualquer jogo seguro, um **Backup Transacional SHA-256** é salvo em `backups/<game_id>/manifest.json`, permitindo restaurar os arquivos originais em 1 clique.
+- O escudo procura assinaturas locais de **EasyAntiCheat**, **BattlEye**, **Vanguard**, **FACEIT**, **RICOCHET** e **XIGNCODE3** e repete a inspeção antes de gravar. Jogos com assinaturas detectadas ou diretórios inacessíveis são bloqueados.
+- Antes de modificar arquivos, o aplicativo grava um manifesto com os hashes SHA-256 em `backups/<game_id>/manifest.json`. A restauração verifica o backup antes de sobrescrever arquivos.

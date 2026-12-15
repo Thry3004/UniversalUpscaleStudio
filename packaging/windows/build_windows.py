@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+from argparse import ArgumentParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -27,6 +28,14 @@ def find_iscc() -> str | None:
 
 
 def main() -> int:
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--require-installer", action="store_true")
+    args = parser.parse_args()
+    iscc = find_iscc()
+    if args.require_installer and not iscc:
+        print("ISCC.exe não encontrado.", file=sys.stderr)
+        return 1
+
     print("[1/2] Running PyInstaller (--onedir --windowed)...")
     pyinstaller_cmd = [
         sys.executable,
@@ -40,7 +49,6 @@ def main() -> int:
     if res.returncode != 0:
         return res.returncode
 
-    iscc = find_iscc()
     if not iscc:
         print("[2/2] ISCC.exe not found; skipping Inno Setup installer compilation.")
         print(f"      Portable dist folder ready at: {ROOT / 'dist' / 'UniversalUpscaleStudio'}")

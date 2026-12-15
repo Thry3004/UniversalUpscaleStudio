@@ -128,92 +128,93 @@ def build_gpu_info(
     )
 
 
+def _gpu_priority(gpu: GPUInfo) -> tuple[bool, bool, bool, int]:
+    return (gpu.supports_native_mfg, gpu.supports_native_fg, gpu.supports_dlss_sr, gpu.vram_mb)
+
+
 def parse_nvidia_smi_output(output: str) -> GPUInfo | None:
-    """Parse CSV output from `nvidia-smi --query-gpu=name,memory.total,driver_version`."""
+    """Parse SMI CSV and prefer a supported RTX adapter over device zero."""
+    candidates = []
     for line in output.strip().splitlines():
-        parts = [p.strip() for p in line.split(",")]
+        parts = [part.strip() for part in line.split(",")]
         if len(parts) < 3 or not parts[0]:
             continue
-        name = parts[0]
-        vram_digits = re.sub(r"[^\d]", "", parts[1])
-        vram_mb = int(vram_digits) if vram_digits else 0
-        driver = parts[2]
-        return build_gpu_info(
-            model=name,
-            vendor="NVIDIA",
-            vram_mb=vram_mb,
-            driver_version=driver,
-            detection_source="nvidia-smi",
-        )
-    return None
+        memory = re.match(r"^\d+", parts[1])
+        candidates.append(build_gpu_info(
+            parts[0], "NVIDIA", int(memory[0]) if memory else 0, parts[2], "nvidia-smi"
+        ))
+    return max(candidates, key=_gpu_priority, default=None)
+
+
+_PCI_GPU = re.compile(
+    r"^(?P<address>(?:[0-9a-f]{4}:)?[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\s+"
+    r"(?:VGA compatible controller|3D controller|Display controller)(?: \[[0-9a-f]{4}\])?: (?P<model>.+)$",
+    re.IGNORECASE,
+)
+_PCI_VENDORS = {"10de": "NVIDIA", "1002": "AMD", "8086": "Intel"}
+
+
+def _lspci_gpus(output: str) -> list[tuple[str, GPUInfo]]:
+    candidates = []
+    for line in output.splitlines():
+        match = _PCI_GPU.match(line)
+        if not match:
+            continue
+        desc = match["model"]
+        pci_id = re.search(r"\[([0-9a-f]{4}):[0-9a-f]{4}\]", desc, re.IGNORECASE)
+        vendor = _PCI_VENDORS.get(pci_id[1].lower(), "Unknown") if pci_id else "Unknown"
+        model = re.sub(r"\s*\[[0-9a-f]{4}:[0-9a-f]{4}\]", "", desc, flags=re.IGNORECASE)
+        candidates.append((
+            match["address"].lower() if len(match["address"]) == 12
+            else f"0000:{match['address'].lower()}",
+            build_gpu_info(model, vendor, 0, "Desconhecido", "lspci"),
+        ))
+    return candidates
+
+
+def _linux_gpu_priority(gpu: GPUInfo) -> tuple:
+    model = gpu.model.upper()
+    discrete = gpu.supports_dlss_sr or "ARC" in model or "RADEON RX" in model
+    return (discrete, *_gpu_priority(gpu), gpu.vendor != "Unknown")
 
 
 def parse_lspci_output(output: str) -> GPUInfo | None:
-    """Parse `lspci -nnk` output for VGA / 3D / Display controllers."""
-    candidates: list[tuple[int, str, str]] = []
-    for line in output.splitlines():
-        if not any(tag in line for tag in ("VGA compatible controller", "3D controller", "Display controller")):
-            continue
-        # Strip PCI address and class prefix
-        desc = line.split(":", 2)[-1].strip()
-        # Clean PCI IDs like [10de:2484]
-        clean_desc = re.sub(r"\s*\[[0-9a-fA-F]{4}:[0-9a-fA-F]{4}\]", "", desc).strip()
-        upper = clean_desc.upper()
-        if "NVIDIA" in upper:
-            candidates.append((3, "NVIDIA", clean_desc))
-        elif "AMD" in upper or "ATI" in upper or "RADEON" in upper:
-            candidates.append((2, "AMD", clean_desc))
-        elif "INTEL" in upper:
-            priority = 2 if "ARC" in upper else 1
-            candidates.append((priority, "Intel", clean_desc))
-        else:
-            candidates.append((0, "Unknown", clean_desc))
-
-    if not candidates:
-        return None
-
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    _, vendor, model = candidates[0]
-    return build_gpu_info(
-        model=model,
-        vendor=vendor,
-        vram_mb=0,
-        driver_version="Kernel/Mesa",
-        detection_source="lspci",
-    )
+    """Parse lspci display controllers and prefer a discrete rendering adapter."""
+    return max((gpu for _, gpu in _lspci_gpus(output)), key=_linux_gpu_priority, default=None)
 
 
 def _probe_pynvml() -> GPUInfo | None:
     try:
         import pynvml  # type: ignore[import-not-found]
-    except Exception:
+    except (ImportError, OSError):
+        return None
+    try:
+        pynvml.nvmlInit()
+    except pynvml.NVMLError:
         return None
 
     try:
-        pynvml.nvmlInit()
-        count = pynvml.nvmlDeviceGetCount()
-        if count < 1:
-            return None
-        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-        raw_name = pynvml.nvmlDeviceGetName(handle)
-        name = raw_name.decode("utf-8", errors="ignore") if isinstance(raw_name, bytes) else str(raw_name)
-        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
-        vram_mb = int(mem.total // (1024 * 1024))
-        raw_drv = pynvml.nvmlSystemGetDriverVersion()
-        driver = raw_drv.decode("utf-8", errors="ignore") if isinstance(raw_drv, bytes) else str(raw_drv)
-        return build_gpu_info(
-            model=name,
-            vendor="NVIDIA",
-            vram_mb=vram_mb,
-            driver_version=driver,
-            detection_source="pynvml",
-        )
-    except Exception:
+        candidates = []
+        raw_driver = pynvml.nvmlSystemGetDriverVersion()
+        driver = raw_driver.decode(errors="replace") if isinstance(raw_driver, bytes) else raw_driver
+        for index in range(pynvml.nvmlDeviceGetCount()):
+            try:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+                raw_name = pynvml.nvmlDeviceGetName(handle)
+                name = raw_name.decode(errors="replace") if isinstance(raw_name, bytes) else raw_name
+                memory = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            except pynvml.NVMLError:
+                continue
+            candidates.append(build_gpu_info(
+                name, "NVIDIA", memory.total // (1024 * 1024), driver, "pynvml"
+            ))
+        return max(candidates, key=_gpu_priority, default=None)
+    except pynvml.NVMLError:
         return None
     finally:
         try:
             pynvml.nvmlShutdown()
-        except Exception:
+        except pynvml.NVMLError:
             pass
 
 
@@ -356,73 +357,62 @@ def _select_best_windows_controller(items: list[dict]) -> GPUInfo | None:
     return scored[0][1]
 
 
-def _probe_linux_sysfs_and_lspci() -> GPUInfo | None:
-    lspci_info: GPUInfo | None = None
+def _probe_linux_sysfs_and_lspci(drm_root: Path = Path("/sys/class/drm")) -> GPUInfo | None:
+    pci_gpus = {}
     try:
-        proc = subprocess.run(
-            ["lspci", "-nnk"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout:
-            lspci_info = parse_lspci_output(proc.stdout)
-    except Exception:
+        proc = subprocess.run(["lspci", "-Dnnk"], capture_output=True, text=True, timeout=5, check=False)
+        if proc.returncode == 0:
+            pci_gpus = dict(_lspci_gpus(proc.stdout))
+    except (OSError, subprocess.TimeoutExpired):
         pass
 
-    vram_mb = 0
-    sys_vendor = ""
-    drm_root = Path("/sys/class/drm")
-    if drm_root.exists():
-        for card_dir in sorted(drm_root.glob("card[0-9]*")):
-            dev_dir = card_dir / "device"
-            if not dev_dir.exists():
+    for card in sorted(drm_root.glob("card[0-9]*")):
+        if not re.fullmatch(r"card\d+", card.name):
+            continue
+        device = (card / "device").resolve()
+        try:
+            vendor_id = (device / "vendor").read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        pci_info = pci_gpus.get(device.name.lower())
+        vendor = pci_info.vendor if pci_info else _PCI_VENDORS.get(vendor_id.removeprefix("0x"))
+        if not vendor:
+            continue
+        memory = 0
+        for filename in ("mem_info_vram_total", "lmem_total_bytes"):
+            try:
+                memory = int((device / filename).read_text(encoding="utf-8"))
+                break
+            except (OSError, ValueError):
                 continue
-            vram_file = dev_dir / "mem_info_vram_total"
-            if vram_file.exists():
-                try:
-                    vram_bytes = int(vram_file.read_text(encoding="utf-8").strip())
-                    vram_mb = max(vram_mb, vram_bytes // (1024 * 1024))
-                except Exception:
-                    pass
-            vendor_file = dev_dir / "vendor"
-            if vendor_file.exists():
-                raw_vendor = vendor_file.read_text(encoding="utf-8").strip().lower()
-                if raw_vendor == "0x10de":
-                    sys_vendor = "NVIDIA"
-                elif raw_vendor == "0x1002":
-                    sys_vendor = "AMD"
-                elif raw_vendor == "0x8086":
-                    sys_vendor = "Intel"
-
-    if lspci_info is not None:
-        return build_gpu_info(
-            model=lspci_info.model,
-            vendor=sys_vendor or lspci_info.vendor,
-            vram_mb=vram_mb or lspci_info.vram_mb,
-            driver_version=lspci_info.driver_version,
-            detection_source="lspci+sysfs" if vram_mb else "lspci",
+        driver = device / "driver"
+        driver_name = driver.resolve().name if driver.exists() else ""
+        try:
+            version = (driver / "module" / "version").read_text(encoding="utf-8").strip()
+        except OSError:
+            version = ""
+        driver_info = " ".join(filter(None, (driver_name, version)))
+        pci_gpus[device.name.lower()] = build_gpu_info(
+            model=pci_info.model if pci_info else f"{vendor} GPU",
+            vendor=vendor,
+            vram_mb=memory // (1024 * 1024),
+            driver_version=driver_info or "Desconhecido",
+            detection_source="lspci+sysfs" if pci_info else "sysfs",
         )
-    if sys_vendor:
-        return build_gpu_info(
-            model=f"{sys_vendor} GPU",
-            vendor=sys_vendor,
-            vram_mb=vram_mb,
-            driver_version="Kernel/Mesa",
-            detection_source="sysfs",
-        )
-    return None
+    return max(pci_gpus.values(), key=_linux_gpu_priority, default=None)
 
 
 def detect_gpu(platform_override: str | None = None) -> GPUInfo:
     """Detect the primary discrete GPU across Windows and Linux."""
     plat = (platform_override or sys.platform).lower()
 
+    generic_nvidia = None
     for probe in (_probe_pynvml, _probe_nvidia_smi):
         result = probe()
-        if result is not None:
+        if result is not None and result.supports_dlss_sr:
             return result
+        if generic_nvidia is None:
+            generic_nvidia = result
 
     if plat.startswith("win"):
         wmi_result = _probe_windows_wmi()
@@ -433,6 +423,8 @@ def detect_gpu(platform_override: str | None = None) -> GPUInfo:
         if linux_result is not None:
             return linux_result
 
+    if generic_nvidia is not None:
+        return generic_nvidia
     return build_gpu_info(
         model="GPU Genérica / Não Detectada",
         vendor="Unknown",
@@ -458,7 +450,7 @@ def detect_system_graphics_status(
             key_path = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers"
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
                 val, _ = winreg.QueryValueEx(key, "HwSchMode")
-                hags_enabled = int(val) == 2
+                hags_enabled = {1: False, 2: True}.get(int(val))
         except Exception:
             hags_enabled = None
 
@@ -478,13 +470,12 @@ def detect_system_graphics_status(
         )
 
     # Linux / CachyOS
-    icd_dir = Path("/usr/share/vulkan/icd.d")
-    icds = list(icd_dir.glob("*.json")) if icd_dir.exists() else []
-    nv_icd = any("nvidia" in p.name.lower() for p in icds)
-    nvapi_ready = nv_icd or gpu_info.vendor.upper() == "NVIDIA"
-    summary = (
-        f"Vulkan ICDs: {len(icds)} | NVAPI/Proton: {'Pronto' if nvapi_ready else 'Modo OptiScaler'}"
-    )
+    icd_dirs = (Path("/etc/vulkan/icd.d"), Path("/usr/share/vulkan/icd.d"))
+    icds = {icd.name for directory in icd_dirs for icd in directory.glob("*.json")}
+    nv_icd = any("nvidia" in name.lower() for name in icds)
+    nvapi_ready = gpu_info.supports_dlss_sr and nv_icd
+    nvapi_status = "Vulkan NVIDIA detectado" if nvapi_ready else "Vulkan NVIDIA não confirmado"
+    summary = f"Vulkan ICDs: {len(icds)} | {nvapi_status}"
     return SystemGraphicsStatus(
         platform="linux",
         hags_enabled=None,

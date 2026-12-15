@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,12 +7,21 @@ name = "universal-upscale-studio"
 version = "1.0.0"
 description = "Cross-platform desktop studio for managing DLSS, Ray Reconstruction, and Frame Generation presets across Windows and Linux/CachyOS."
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "PySide6>=6.6.0",
     "nvidia-ml-py>=12.535.0",
+    "ruamel.yaml>=0.18.6,<0.20",
 ]
+
+[project.gui-scripts]
+universal-upscale-studio = "main:main"
+
+[tool.setuptools]
+packages = ["core", "ui"]
+py-modules = ["main"]
 
 [project.optional-dependencies]
 dev = [

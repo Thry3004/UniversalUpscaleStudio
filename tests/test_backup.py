@@ -2,6 +2,9 @@
 
 from pathlib import Path
 
+import pytest
+
+from core import backup
 from core.backup import BackupManager, compute_sha256
 
 
@@ -72,3 +75,45 @@ def test_restore_detects_tampered_backup(tmp_path: Path) -> None:
     res = mgr.restore_original("game_2", dry_run=False)
     assert res.success is False
     assert "SHA-256" in res.message
+
+
+def test_restore_removes_empty_directories_created_by_a_mod(tmp_path: Path) -> None:
+    game = tmp_path / "Game"
+    game.mkdir()
+    manager = BackupManager(tmp_path / "backup")
+    manager.create_snapshot("game", "Game", game, [], ["mods/nested/helper.dll"])
+    added = game / "mods" / "nested" / "helper.dll"
+    added.parent.mkdir(parents=True)
+    added.touch()
+    assert manager.restore_original("game", expected_game_dir=game).success
+    assert not (game / "mods").exists()
+
+
+def test_failed_restore_leaves_the_previous_files_and_can_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    game = tmp_path / "Game"
+    game.mkdir()
+    for name in ("first.dll", "second.dll"):
+        (game / name).write_bytes(b"original")
+    manager = BackupManager(tmp_path / "backup")
+    manager.create_snapshot("game", "Game", game, ["first.dll", "second.dll"], [])
+    for name in ("first.dll", "second.dll"):
+        (game / name).write_bytes(b"applied")
+
+    write = backup.atomic_write
+
+    def fail_second(path, writer):
+        if path.name == "second.dll":
+            raise PermissionError("Restore failure")
+        write(path, writer)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(backup, "atomic_write", fail_second)
+        assert not manager.restore_original("game").success
+    assert manager.has_backup("game")
+    assert (game / "first.dll").read_bytes() == b"applied"
+    assert (game / "second.dll").read_bytes() == b"applied"
+    assert manager.restore_original("game").success
+    assert (game / "first.dll").read_bytes() == b"original"
+    assert (game / "second.dll").read_bytes() == b"original"

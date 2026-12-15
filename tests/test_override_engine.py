@@ -3,9 +3,14 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from core.backup import BackupManager
 from core.gpu_detector import build_gpu_info
 from core.override_engine import (
+    DRS_DLSS_RR_PRESET_LETTER,
+    DRS_DLSS_SR_DLL_OVERRIDE,
+    DRS_DLSS_SR_PRESET_LETTER,
     OverrideEngine,
     OverrideSelection,
     apply_to_heroic_config,
@@ -27,7 +32,13 @@ def _make_engine(tmp_path: Path, platform_override: str) -> tuple[OverrideEngine
     paths = ensure_directories(get_app_paths(platform_override=platform_override, env_override=env))
     backup = BackupManager(paths.backups_dir)
     cfg = UserConfigManager(paths.config_file)
-    return OverrideEngine(paths, backup, cfg, platform_override=platform_override), paths.mods_repo_dir
+    def unexpected_driver_session():
+        pytest.fail("Unit tests must inject a fake DRS session.")
+
+    return OverrideEngine(
+        paths, backup, cfg, platform_override=platform_override,
+        drs_session_factory=unexpected_driver_session,
+    ), paths.mods_repo_dir
 
 
 def test_engine_blocks_anti_cheat_games(tmp_path: Path) -> None:
@@ -154,47 +165,74 @@ def _rtx(model: str = "NVIDIA GeForce RTX 3060"):
     return build_gpu_info(model, "NVIDIA", 12288, "566.14", "test")
 
 
-def test_windows_drs_profile_uses_profile_inspector_ids_and_reverts(tmp_path: Path) -> None:
-    calls: list[str] = []
+class FakeDrs:
+    def __init__(self):
+        self.current = {DRS_DLSS_SR_PRESET_LETTER: 6, 99: 10}
+        self.staged = {}
+        self.fail_save = False
 
-    def fake_import(exe: Path, nip: Path) -> tuple[bool, str]:
-        calls.append(nip.read_text(encoding="utf-16"))
-        return True, "ok"
+    def __enter__(self):
+        self.staged = self.current.copy()
+        return self
 
-    engine, mods_repo = _make_engine(tmp_path, "win32")
-    engine.nip_importer = fake_import
-    (mods_repo / "nvidiaProfileInspector").mkdir()
-    (mods_repo / "nvidiaProfileInspector" / "nvidiaProfileInspector.exe").write_bytes(b"MZ")
+    def __exit__(self, *_exc):
+        pass
 
-    game_dir = tmp_path / "CP"
-    game_dir.mkdir()
-    exe = game_dir / "Cyberpunk2077.exe"
-    exe.write_bytes(b"MZ")
-    game = GameEntry(game_id="cp", name="Cyberpunk", source="Steam", install_dir=game_dir, executable=exe)
+    def stage(self, executable, profile, values):
+        previous = {str(key): self.staged.get(key) for key in values}
+        self.staged.update(values)
+        return {
+            "executable": str(executable), "profile": profile, "created": False, "values": previous,
+        }
 
-    res = engine.apply_override(game, OverrideSelection("K", "none", "D"), _rtx())
-    assert res.success is True
-    assert len(calls) == 1
-    nip = calls[0]
-    assert f"<SettingID>{0x10E41DF3}</SettingID><SettingValue>11</SettingValue>" in nip
-    assert f"<SettingID>{0x10E41DF7}</SettingID><SettingValue>4</SettingValue>" in nip
-    assert f"<SettingID>{0x10E41E01}</SettingID><SettingValue>1</SettingValue>" in nip
-    assert "<string>cyberpunk2077.exe</string>" in nip
+    def stage_restore(self, baseline):
+        for key, value in baseline["values"].items():
+            if value is None:
+                self.staged.pop(int(key), None)
+            else:
+                self.staged[int(key)] = value
 
-    restored = engine.restore_game(game)
-    assert restored.success is True
-    assert len(calls) == 2
-    assert f"<SettingID>{0x10E41DF3}</SettingID><SettingValue>0</SettingValue>" in calls[1]
+    def save(self):
+        if self.fail_save:
+            self.fail_save = False
+            raise OSError("Driver indisponível")
+        self.current = self.staged.copy()
 
 
-def test_windows_drs_without_profile_inspector_warns(tmp_path: Path) -> None:
+def test_windows_drs_restores_previous_values_after_switching(tmp_path: Path) -> None:
     engine, _ = _make_engine(tmp_path, "win32")
-    game_dir = tmp_path / "G"
-    game_dir.mkdir()
-    game = GameEntry(game_id="g", name="G", source="Steam", install_dir=game_dir)
-    res = engine.apply_override(game, OverrideSelection("K", "none", "default"), _rtx())
-    assert res.success is True
-    assert any("NÃO foi aplicado ao driver" in w for w in res.warnings)
+    driver = FakeDrs()
+    engine.drs_session_factory = lambda: driver
+    exe = tmp_path / "game.exe"
+    exe.touch()
+    game = GameEntry(game_id="game", name="Game", source="Steam", install_dir=tmp_path, executable=exe)
+
+    assert engine.apply_override(game, OverrideSelection("K", "none", "D"), _rtx()).success
+    assert driver.current[DRS_DLSS_SR_DLL_OVERRIDE] == 1
+    assert driver.current[DRS_DLSS_SR_PRESET_LETTER] == 11
+    assert driver.current[DRS_DLSS_RR_PRESET_LETTER] == 4
+    assert engine.apply_override(game, OverrideSelection("M"), _rtx()).success
+    assert DRS_DLSS_RR_PRESET_LETTER not in driver.current
+    assert driver.current[DRS_DLSS_SR_PRESET_LETTER] == 13
+    assert engine.restore_game(game).success
+    assert driver.current == {DRS_DLSS_SR_PRESET_LETTER: 6, 99: 10}
+
+
+def test_failed_drs_save_does_not_mark_profile_as_applied(tmp_path: Path) -> None:
+    engine, _ = _make_engine(tmp_path, "win32")
+    driver = FakeDrs()
+    driver.fail_save = True
+    engine.drs_session_factory = lambda: driver
+    exe = tmp_path / "game.exe"
+    exe.touch()
+    game = GameEntry(game_id="game", name="Game", source="Steam", install_dir=tmp_path, executable=exe)
+    result = engine.apply_override(game, OverrideSelection("K"), _rtx())
+
+    assert not result.success
+    assert "Driver indisponível" in result.error
+    assert driver.current == {DRS_DLSS_SR_PRESET_LETTER: 6, 99: 10}
+    assert engine.config.get_applied_profile(game.game_id) is None
+    assert not engine.backup.has_backup(game.game_id)
 
 
 def test_optiscaler_release_folder_template_and_mode_switch(tmp_path: Path) -> None:
@@ -255,3 +293,106 @@ def test_missing_mod_fails_real_apply(tmp_path: Path) -> None:
     assert res.success is False
     assert "OptiScaler" in res.error
     assert list(game_dir.iterdir()) == []
+
+
+def test_launcher_simulation_apply_switch_and_restore(tmp_path: Path) -> None:
+    engine, mods = _make_engine(tmp_path, "linux")
+    game_dir = tmp_path / "Game"
+    game_dir.mkdir()
+    launcher_dir = tmp_path / "heroic"
+    config_dir = launcher_dir / "GamesConfig"
+    config_dir.mkdir(parents=True)
+    settings = config_dir / "app.json"
+    original = (
+        b'{"app":{"enviromentOptions":[{"key":"EXISTING","value":"42"},'
+        b'{"key":"WINEDLLOVERRIDES","value":"xaudio2_7,dxgi=b"}]}}'
+    )
+    settings.write_bytes(original)
+    (mods / "OptiScaler.dll").write_bytes(b"DLL")
+    game = GameEntry(
+        "game", "Game", "Heroic", game_dir, store_app_id="app",
+        store_metadata={"heroic_config_dir": str(launcher_dir)},
+    )
+    selection = OverrideSelection("K", "fsr31_optiscaler")
+    assert engine.apply_override(game, selection, _rtx(), True, apply_launcher=True).success
+    assert settings.read_bytes() == original
+    assert engine.apply_override(game, selection, _rtx(), apply_launcher=True).success
+    assert "xaudio2_7=b;dxgi=n,b" in settings.read_text(encoding="utf-8")
+    assert (game_dir / "dxgi.dll").is_file()
+    assert engine.apply_override(game, OverrideSelection("M"), _rtx()).success
+    assert "xaudio2_7,dxgi=b" in settings.read_text(encoding="utf-8")
+    assert not (game_dir / "dxgi.dll").is_file()
+    assert engine.restore_game(game).success
+    assert settings.read_bytes() == original
+
+
+def test_launcher_block_checks_files_added_after_scanning(tmp_path: Path) -> None:
+    engine, _ = _make_engine(tmp_path, "linux")
+    game_dir = tmp_path / "Game"
+    game_dir.mkdir()
+    marker = game_dir.joinpath(*["Data"] * 6, "EasyAntiCheat")
+    marker.mkdir(parents=True)
+    config = tmp_path / "game.yml"
+    config.write_text("system: {}\n", encoding="utf-8")
+    game = GameEntry("game", "Game", "Lutris", game_dir, store_metadata={"lutris_yaml": str(config)})
+    result = engine.apply_override(game, OverrideSelection("K"), _rtx(), apply_launcher=True)
+    assert not result.success
+    assert "Anti-Cheat" in result.error
+    assert config.read_text(encoding="utf-8") == "system: {}\n"
+
+
+def test_apply_rolls_back_incomplete_mod_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core import override_engine
+
+    engine, mods = _make_engine(tmp_path, "linux")
+    (mods / "OptiScaler.dll").write_bytes(b"MOD")
+    game_dir = tmp_path / "Game"
+    game_dir.mkdir()
+    proxy = game_dir / "dxgi.dll"
+    proxy.write_bytes(b"ORIGINAL")
+    game = GameEntry("game", "Game", "Steam", game_dir)
+    write = override_engine.atomic_write
+
+    def fail_ini(path, writer):
+        if path.name == "OptiScaler.ini":
+            raise PermissionError("Falha de gravação simulada")
+        write(path, writer)
+
+    monkeypatch.setattr(override_engine, "atomic_write", fail_ini)
+    selected = OverrideSelection("K", "fsr31_optiscaler")
+    result = engine.apply_override(game, selected, _rtx())
+    assert not result.success
+    assert "revertidos" in result.error
+    assert proxy.read_bytes() == b"ORIGINAL"
+    assert not engine.backup.has_backup(game.game_id)
+    assert engine.config.get_applied_profile(game.game_id) is None
+
+
+def test_lutris_flow_yaml_preserves_other_settings(tmp_path: Path) -> None:
+    config = tmp_path / "game.yml"
+    config.write_text("system: {env: {ORIGINAL: 'yes'}} # keep\n", encoding="utf-8")
+    assert apply_to_lutris_config(config, {"NEW": "'value'"}) == config
+    from ruamel.yaml import YAML
+
+    text = config.read_text(encoding="utf-8")
+    assert "# keep" in text
+    assert YAML(typ="safe").load(text)["system"]["env"] == {"ORIGINAL": "yes", "NEW": "'value'"}
+
+
+def test_nukem_release_uses_the_same_proxy_in_preview_and_apply(tmp_path: Path) -> None:
+    engine, mods = _make_engine(tmp_path, "linux")
+    variant = mods / "dlssg-to-fsr3" / "dll_winhttp"
+    variant.mkdir(parents=True)
+    (variant / "dlssg_to_fsr3_amd_is_better.dll").touch()
+    (variant / "winhttp.dll").touch()
+    game_dir = tmp_path / "Game"
+    game_dir.mkdir()
+    game = GameEntry("game", "Game", "Steam", game_dir)
+    selection = OverrideSelection("K", "fsr3_nukem")
+    preview = engine.preview_proton(selection, _rtx())
+    result = engine.apply_override(game, selection, _rtx())
+
+    assert result.success
+    assert (game_dir / "winhttp.dll").exists()
+    assert result.proton_launch_command == preview
+    assert 'WINEDLLOVERRIDES="winhttp=n,b"' in preview

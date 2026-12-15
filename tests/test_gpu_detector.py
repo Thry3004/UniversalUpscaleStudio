@@ -52,6 +52,13 @@ def test_live_detect_gpu_returns_valid_info() -> None:
     assert isinstance(gpu.tier, GPUTier)
 
 
+def test_nvidia_smi_uses_the_rtx_adapter_on_a_mixed_system() -> None:
+    info = parse_nvidia_smi_output("NVIDIA GeForce GTX 1660, 6144, 621.47\nNVIDIA GeForce RTX 3060, 12288, 621.47")
+    assert info is not None
+    assert info.model.endswith("RTX 3060")
+    assert info.vram_mb == 12288
+
+
 def test_classify_workstation_naming() -> None:
     from core.gpu_detector import GPUTier, classify_gpu_tier
 

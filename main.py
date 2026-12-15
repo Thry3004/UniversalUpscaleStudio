@@ -54,7 +54,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.diagnostics:
         return run_diagnostics()
 
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtCore import QLockFile
+    from PySide6.QtWidgets import QApplication, QMessageBox
 
     from ui.main_window import MainWindow
     from ui.theme import DARK_STYLESHEET
@@ -63,7 +64,17 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("UniversalUpscaleStudio")
     app.setStyleSheet(DARK_STYLESHEET)
 
-    window = MainWindow()
+    paths = ensure_directories(get_app_paths())
+    lock = QLockFile(str(paths.config_dir / "app.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock():
+        QMessageBox.information(
+            None, "Universal Upscale Studio",
+            "Outra instância está usando esta configuração ou não foi possível bloqueá-la.",
+        )
+        return 1
+
+    window = MainWindow(paths=paths)
     window.show()
     return app.exec()
 

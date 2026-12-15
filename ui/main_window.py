@@ -8,7 +8,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, QThread, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -38,14 +38,7 @@ from core.gpu_detector import (
     detect_gpu,
     detect_system_graphics_status,
 )
-from core.override_engine import (
-    OverrideEngine,
-    OverrideSelection,
-    apply_to_heroic_config,
-    apply_to_lutris_config,
-    generate_proton_env_vars,
-    generate_proton_launch_command,
-)
+from core.override_engine import EngineResult, OverrideEngine, OverrideSelection
 from core.paths import AppPaths, ensure_directories, get_app_paths
 from core.presets_catalog import (
     DLSS_SR_PRESETS,
@@ -113,12 +106,12 @@ class MainWindow(QMainWindow):
         self.selected_game: GameEntry | None = None
         self._scan_thread: QThread | None = None
         self._scan_worker: _LibraryScanWorker | None = None
+        self._close_after_scan = False
 
         self.setWindowTitle("Universal Upscale & FrameGen Studio")
         self.resize(1340, 820)
         self._build_ui()
         self._populate_dropdowns()
-        self._apply_recommended_to_dropdowns()
         self._update_inspector(focus_category="dlss_sr")
 
         if auto_scan:
@@ -332,12 +325,14 @@ class MainWindow(QMainWindow):
         self.inspector_card.update_inspection(focused_map[focus_category], self.gpu, (sr, fg, rr))
 
         if not self.platform.startswith("win"):
-            cmd = generate_proton_launch_command(
-                sel, self.gpu, optiscaler_proxy=self.engine.optiscaler_proxy
-            )
-            allow_apply = bool(
-                self.selected_game and self.selected_game.source in ("Heroic", "Lutris")
-            )
+            game = self.selected_game
+            eligible = game is not None and not game.anti_cheat.detected
+            cmd = self.engine.preview_proton(sel, self.gpu) if eligible else ""
+            try:
+                launcher = self.engine.launcher_path(game) if eligible else None
+                allow_apply = launcher is not None and launcher.is_file() and self._scan_thread is None
+            except (OSError, ValueError):
+                allow_apply = False
             self.proton_box.set_command(cmd, allow_launcher_apply=allow_apply)
 
     def refresh_library(self) -> None:
@@ -357,9 +352,11 @@ class MainWindow(QMainWindow):
         worker.failed.connect(self._on_scan_failed)
         worker.finished.connect(thread.quit)
         worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
         thread.finished.connect(self._on_scan_thread_done)
         self._scan_thread = thread
         self._scan_worker = worker
+        self._update_game_actions()
         thread.start()
 
     def _on_scan_finished(self, games: list) -> None:
@@ -373,18 +370,22 @@ class MainWindow(QMainWindow):
     def _on_scan_thread_done(self) -> None:
         if self._scan_thread is not None:
             self._scan_thread.deleteLater()
-        if self._scan_worker is not None:
-            self._scan_worker.deleteLater()
         self._scan_thread = None
         self._scan_worker = None
         self.rescan_btn.setEnabled(True)
         self.add_folder_btn.setEnabled(True)
         self.add_exe_btn.setEnabled(True)
+        if self._close_after_scan:
+            self.close()
+        else:
+            self._update_game_actions()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
         if self._scan_thread is not None:
-            self._scan_thread.quit()
-            self._scan_thread.wait(5000)
+            self._close_after_scan = True
+            self.hide()
+            event.ignore()
+            return
         super().closeEvent(event)
 
     def set_games_for_testing(self, games: list[GameEntry]) -> None:
@@ -392,10 +393,13 @@ class MainWindow(QMainWindow):
         self._filter_games_table()
 
     def _filter_games_table(self) -> None:
+        selected_id = self.selected_game.game_id if self.selected_game else None
         query = self.search_input.text().strip().lower()
         self.filtered_games = [
             g for g in self.games if not query or query in g.name.lower() or query in g.source.lower()
         ]
+        blocker = QSignalBlocker(self.games_table.selectionModel())
+        self.games_table.clearSelection()
         self.games_table.setRowCount(len(self.filtered_games))
 
         for row, game in enumerate(self.filtered_games):
@@ -408,7 +412,7 @@ class MainWindow(QMainWindow):
                 ac_item.setBackground(QColor("#561c22"))
                 ac_item.setForeground(QColor("#ffa198"))
             else:
-                ac_item = QTableWidgetItem("Seguro")
+                ac_item = QTableWidgetItem("Nenhum detectado")
                 ac_item.setForeground(QColor("#56d364"))
 
             if game.applied_profile:
@@ -426,33 +430,41 @@ class MainWindow(QMainWindow):
             self.games_table.setItem(row, 2, dll_item)
             self.games_table.setItem(row, 3, ac_item)
             self.games_table.setItem(row, 4, prof_item)
+            if game.game_id == selected_id:
+                self.games_table.selectRow(row)
+        blocker.unblock()
+        self._on_game_selected(reset_selection=selected_id != self._selected_game_id())
 
-    def _on_game_selected(self) -> None:
+    def _table_game(self) -> GameEntry | None:
         rows = self.games_table.selectionModel().selectedRows()
-        if not rows:
-            self.selected_game = None
-            return
-        idx = rows[0].row()
-        if idx < 0 or idx >= len(self.filtered_games):
-            return
-        game = self.filtered_games[idx]
+        row = rows[0].row() if rows else -1
+        return self.filtered_games[row] if 0 <= row < len(self.filtered_games) else None
+
+    def _selected_game_id(self) -> str | None:
+        game = self._table_game()
+        return game.game_id if game else None
+
+    def _on_game_selected(self, reset_selection: bool = True) -> None:
+        game = self._table_game()
         self.selected_game = game
-        self.selected_game_label.setText(f"{game.name} ({game.source})")
-        self.selected_path_label.setText(str(game.install_dir))
-
-        if game.anti_cheat.detected:
-            self.apply_btn.setEnabled(False)
-            self.restore_btn.setEnabled(False)
+        self.selected_game_label.setText(
+            f"{game.name} ({game.source})" if game else "Nenhum jogo selecionado"
+        )
+        self.selected_path_label.setText(str(game.install_dir) if game else "")
+        if game and game.anti_cheat.detected:
             self.log(f"[Escudo Anti-Cheat] '{game.name}' bloqueado: {', '.join(game.anti_cheat.systems)}")
-        else:
-            self.apply_btn.setEnabled(True)
-            self.restore_btn.setEnabled(self.backup_manager.has_backup(game.game_id))
+        if reset_selection:
+            profile = (game.applied_profile or {}) if game else {}
+            self._set_combo_by_data(self.dlss_sr_combo, profile.get("dlss_sr", "default"))
+            self._set_combo_by_data(self.frame_gen_combo, profile.get("frame_gen", "none"))
+            self._set_combo_by_data(self.ray_recon_combo, profile.get("ray_recon", "default"))
+        self._update_game_actions()
 
-        if game.applied_profile:
-            self._set_combo_by_data(self.dlss_sr_combo, game.applied_profile.get("dlss_sr", "default"))
-            self._set_combo_by_data(self.frame_gen_combo, game.applied_profile.get("frame_gen", "none"))
-            self._set_combo_by_data(self.ray_recon_combo, game.applied_profile.get("ray_recon", "default"))
-
+    def _update_game_actions(self) -> None:
+        game = self.selected_game
+        eligible = game is not None and not game.anti_cheat.detected and self._scan_thread is None
+        self.apply_btn.setEnabled(eligible)
+        self.restore_btn.setEnabled(eligible and self.backup_manager.has_backup(game.game_id))
         self._update_inspector(focus_category="dlss_sr")
 
     def _on_add_folder(self) -> None:
@@ -488,62 +500,37 @@ class MainWindow(QMainWindow):
         res = self.engine.apply_override(
             self.selected_game, self.current_selection(), self.gpu, dry_run=dry_run
         )
-        if not res.success:
-            self.log(f"ERRO: {res.error}")
-            if not dry_run:
-                QMessageBox.warning(self, "Operação Bloqueada", res.error)
-            return
-
-        for action in res.actions:
-            self.log(action)
-        for warning in res.warnings:
-            self.log(f"AVISO: {warning}")
-
-        if not dry_run:
-            self._filter_games_table()
-            self.restore_btn.setEnabled(self.backup_manager.has_backup(self.selected_game.game_id))
+        self._show_engine_result(res)
 
     def _on_restore_clicked(self) -> None:
         if self.selected_game is None:
             return
         dry_run = self.dry_run_checkbox.isChecked()
         res = self.engine.restore_game(self.selected_game, dry_run=dry_run)
-        if res.success:
-            for action in res.actions:
-                self.log(action)
-            for warning in res.warnings:
-                self.log(f"AVISO: {warning}")
-            if not dry_run:
-                self._filter_games_table()
-                self.restore_btn.setEnabled(False)
-        else:
-            self.log(f"ERRO ao restaurar: {res.error}")
+        self._show_engine_result(res)
+        if res.success and not dry_run:
+            self._on_game_selected()
 
     def _on_apply_heroic_lutris(self) -> None:
         if self.selected_game is None:
             return
-        dry_run = self.dry_run_checkbox.isChecked()
-        env_vars = generate_proton_env_vars(
-            self.current_selection(), self.gpu, optiscaler_proxy=self.engine.optiscaler_proxy
+        res = self.engine.apply_override(
+            self.selected_game, self.current_selection(), self.gpu,
+            dry_run=self.dry_run_checkbox.isChecked(), apply_launcher=True,
         )
-        meta = self.selected_game.store_metadata
-        if self.selected_game.source == "Heroic" and self.selected_game.store_app_id:
-            cfg_dir = Path(meta.get("heroic_config_dir", str(Path.home() / ".config" / "heroic")))
-            updated = apply_to_heroic_config(
-                cfg_dir, self.selected_game.store_app_id, env_vars, dry_run=dry_run
-            )
-            self.log(
-                f"Heroic atualizado: {updated}"
-                if updated
-                else "Arquivo GamesConfig do Heroic não encontrado para este jogo."
-            )
-        elif self.selected_game.source == "Lutris" and meta.get("lutris_yaml"):
-            updated = apply_to_lutris_config(Path(meta["lutris_yaml"]), env_vars, dry_run=dry_run)
-            self.log(
-                f"Lutris atualizado: {updated}"
-                if updated
-                else "Arquivo YAML do Lutris não encontrado para este jogo."
-            )
+        self._show_engine_result(res)
+
+    def _show_engine_result(self, result: EngineResult) -> None:
+        for action in result.actions:
+            self.log(action)
+        for warning in result.warnings:
+            self.log(f"AVISO: {warning}")
+        if not result.success:
+            self.log(f"ERRO: {result.error}")
+            if not result.dry_run:
+                QMessageBox.warning(self, "Falha na configuração", result.error)
+        if not result.dry_run:
+            self._filter_games_table()
 
     def log(self, message: str) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")

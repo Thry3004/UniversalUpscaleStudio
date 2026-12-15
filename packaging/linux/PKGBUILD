@@ -3,18 +3,20 @@ pkgname=universal-upscale-studio
 pkgver=1.0.0
 pkgrel=1
 pkgdesc="Cross-platform PySide6 studio for DLSS, Ray Reconstruction, and Frame Generation presets"
-arch=('any')
+arch=('x86_64')
 url="https://github.com/Thry3004/UniversalUpscaleStudio"
 license=('MIT')
 depends=(
   'python'
   'pyside6'
   'pciutils'
+  'python-ruamel-yaml'
 )
 optdepends=(
   'nvidia-utils: NVIDIA GPU detection via nvidia-smi and NVAPI/Proton support'
   'python-pynvml: Direct NVML telemetry queries'
   'vulkan-icd-loader: Vulkan ICD verification'
+  'qt6-wayland: native Wayland support'
   'steam: Steam library auto-detection'
   'heroic-games-launcher-bin: Heroic Games Launcher integration'
   'lutris: Lutris library integration'
@@ -28,8 +30,9 @@ package() {
 
   install -dm755 "${pkgdir}/opt/${pkgname}"
   cp -a "${root_dir}/main.py" "${pkgdir}/opt/${pkgname}/"
-  cp -a "${root_dir}/core" "${pkgdir}/opt/${pkgname}/"
-  cp -a "${root_dir}/ui" "${pkgdir}/opt/${pkgname}/"
+  for module in core ui; do
+    install -Dm644 -t "${pkgdir}/opt/${pkgname}/${module}" "${root_dir}/${module}/"*.py
+  done
   install -dm755 "${pkgdir}/opt/${pkgname}/mods_repo"
   install -Dm644 "${root_dir}/mods_repo/README.md" "${pkgdir}/opt/${pkgname}/mods_repo/README.md"
 

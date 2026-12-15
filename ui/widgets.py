@@ -146,6 +146,7 @@ class ProtonLaunchBox(QFrame):
 
     def set_command(self, cmd: str, allow_launcher_apply: bool = False) -> None:
         self.cmd_input.setText(cmd)
+        self.copy_btn.setEnabled(bool(cmd))
         self.launcher_btn.setEnabled(allow_launcher_apply)
 
     def _copy_command(self) -> None:

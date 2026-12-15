@@ -154,3 +154,40 @@ def test_scan_epic_heroic_lutris_and_custom_folders(tmp_path: Path) -> None:
     cfg_reloaded = UserConfigManager(tmp_path / "config.json")
     assert len(cfg_reloaded.custom_folders) == 1
     assert len(cfg_reloaded.custom_executables) == 1
+
+
+def test_custom_library_keeps_games_separate_and_checks_nested_anticheat(tmp_path: Path) -> None:
+    for name in ("GameA", "GameB"):
+        binaries = tmp_path / name / "Binaries" / "Win64"
+        binaries.mkdir(parents=True)
+        (binaries / f"{name}.exe").touch()
+        (binaries / "nvngx_dlss.dll").touch()
+    marker = tmp_path.joinpath("GameA", *["Data"] * 6, "BattlEye")
+    marker.mkdir(parents=True)
+
+    games = {game.name: game for game in scan_custom_folder(tmp_path)}
+    assert set(games) == {"GameA", "GameB"}
+    assert games["GameA"].anti_cheat.detected
+    assert not games["GameB"].anti_cheat.detected
+
+
+def test_heroic_sideload_omits_invalid_manifests(tmp_path: Path) -> None:
+    heroic = tmp_path / "heroic"
+    legendary = heroic / "legendaryConfig" / "legendary"
+    legendary.mkdir(parents=True)
+    (legendary / "installed.json").write_text('{"missing":{"title":"Missing path"}}', encoding="utf-8")
+    sideload = heroic / "sideload_apps"
+    sideload.mkdir()
+    game = tmp_path / "Game"
+    game.mkdir()
+    (game / "game.exe").touch()
+    payload = {
+        "games": [{
+            "app_name": "app", "title": "Sideloaded", "is_installed": True,
+            "install": {"install_path": str(game), "executable": str(game / "game.exe")},
+        }]
+    }
+    (sideload / "library.json").write_text(json.dumps(payload), encoding="utf-8")
+    games = scan_heroic_linux(heroic)
+    assert [entry.name for entry in games] == ["Sideloaded"]
+    assert games[0].executable == game / "game.exe"

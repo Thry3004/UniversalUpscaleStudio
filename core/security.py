@@ -62,21 +62,18 @@ class AntiCheatReport:
         return f"BLOQUEADO (Anti-Cheat: {', '.join(self.systems)})"
 
 
-def scan_anti_cheat(game_dir: Path, max_depth: int = 4) -> AntiCheatReport:
+def scan_anti_cheat(game_dir: Path, max_depth: int | None = None) -> AntiCheatReport:
     """Inspect a game directory and its subdirectories for known anti-cheat systems."""
     if not game_dir.exists() or not game_dir.is_dir():
         return AntiCheatReport(detected=False)
 
     found_systems: list[str] = []
     matched_paths: list[str] = []
-    base_parts = len(game_dir.resolve().parts)
+    errors = []
 
-    for root, dirs, files in os.walk(game_dir):
+    for root, dirs, files in os.walk(game_dir, onerror=errors.append):
         root_path = Path(root)
-        depth = len(root_path.resolve().parts) - base_parts
-        if depth > max_depth:
-            dirs[:] = []
-            continue
+        depth = len(root_path.relative_to(game_dir).parts)
 
         # Check directory names
         for d in dirs:
@@ -95,6 +92,15 @@ def scan_anti_cheat(game_dir: Path, max_depth: int = 4) -> AntiCheatReport:
                     if system not in found_systems:
                         found_systems.append(system)
                     matched_paths.append(str(root_path / f))
+
+        dirs[:] = [
+            name for name in dirs
+            if (max_depth is None or depth < max_depth)
+            and not (root_path / name).is_symlink()
+            and not getattr(root_path / name, "is_junction", lambda: False)()
+        ]
+    if errors:
+        found_systems.append("varredura incompleta por erro de acesso")
 
     return AntiCheatReport(
         detected=bool(found_systems),

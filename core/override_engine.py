@@ -1,48 +1,38 @@
 """Override execution engine for Windows (DRS/NVAPI + DLLs) and Linux (Proton/OptiScaler).
 
-References used for the formats generated here:
-- NVIDIA DRS setting IDs: NVIDIA Profile Inspector `CustomSettingNames.xml`.
-- Proton/Linux DRS overrides: dxvk-nvapi wiki "Passing driver settings"
-  (`DXVK_NVAPI_DRS_SETTINGS=name=value,...`, names and values case-insensitive).
-- OptiScaler: wiki "Manual Installation" and the shipped `OptiScaler.ini`
-  (`OptiScaler.dll` renamed to a proxy such as `dxgi.dll`; `[FrameGen] FGInput/FGOutput`;
-  `[DLSS]`/`[DLSSD] RenderPreset*` numeric presets, 1 = A ... 15 = O).
-- dlssg-to-fsr3: README "Universal" install (`dlssg_to_fsr3_amd_is_better.dll` plus one of
-  `version.dll`, `winhttp.dll` or `dbghelp.dll`).
+Windows profiles use NVIDIA NVAPI. Proton variables use DXVK-NVAPI.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import shutil
-import subprocess
 import sys
-from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
+from io import StringIO
 from pathlib import Path
 from typing import Any
-from xml.sax.saxutils import escape
 
-from core.backup import BackupManager
+from ruamel.yaml import YAML, YAMLError
+
+from core.backup import BackupManager, atomic_write, local_file
 from core.gpu_detector import GPUInfo, GPUTier, detect_system_graphics_status
+from core.nvidia_drs import NvidiaDrsSession
 from core.paths import AppPaths, get_bundled_mods_repo_dir
 from core.presets_catalog import PresetItem, get_preset
 from core.scanner import GameEntry, UserConfigManager
+from core.security import scan_anti_cheat
 
-# NVIDIA DRS setting IDs (NVIDIA Profile Inspector CustomSettingNames.xml)
+# NVIDIA DRS setting IDs (NvApiDriverSettings.h)
 DRS_DLSS_SR_DLL_OVERRIDE = 0x10E41E01  # "DLSS - Enable DLL Override"
 DRS_DLSS_RR_DLL_OVERRIDE = 0x10E41E02  # "DLSS-RR - Enable DLL Override"
 DRS_DLSS_FG_DLL_OVERRIDE = 0x10E41E03  # "DLSS-FG - Enable DLL Override"
 DRS_DLSS_SR_PRESET_LETTER = 0x10E41DF3  # "DLSS - Forced Preset Letter"
 DRS_DLSS_RR_PRESET_LETTER = 0x10E41DF7  # "DLSS-RR - Forced Preset Letter"
-
-_DRS_SETTING_NAMES: dict[int, str] = {
-    DRS_DLSS_SR_DLL_OVERRIDE: "DLSS - Enable DLL Override",
-    DRS_DLSS_RR_DLL_OVERRIDE: "DLSS-RR - Enable DLL Override",
-    DRS_DLSS_FG_DLL_OVERRIDE: "DLSS-FG - Enable DLL Override",
-    DRS_DLSS_SR_PRESET_LETTER: "DLSS - Forced Preset Letter",
-    DRS_DLSS_RR_PRESET_LETTER: "DLSS-RR - Forced Preset Letter",
+_DRS_MANAGED_IDS = {
+    DRS_DLSS_SR_DLL_OVERRIDE, DRS_DLSS_RR_DLL_OVERRIDE, DRS_DLSS_FG_DLL_OVERRIDE,
+    DRS_DLSS_SR_PRESET_LETTER, DRS_DLSS_RR_PRESET_LETTER,
 }
 
 OPTISCALER_DLL = "OptiScaler.dll"
@@ -63,13 +53,11 @@ NUKEM_DLL = "dlssg_to_fsr3_amd_is_better.dll"
 NUKEM_SUBDIR = "dlssg-to-fsr3"
 NUKEM_PROXY_NAMES = ("version.dll", "winhttp.dll", "dbghelp.dll")
 
-PROFILE_INSPECTOR_EXE = "nvidiaProfileInspector.exe"
-PROFILE_INSPECTOR_SUBDIR = "nvidiaProfileInspector"
-
 # Files inside a mod release folder that must never be copied into a game directory
 _MOD_SKIP_SUFFIXES = (".bat", ".sh", ".txt", ".md", ".reg", ".log", ".pdf", ".url")
 
 _DLSS_QUALITY_KEYS = (
+    "RenderPresetForAll",
     "RenderPresetDLAA",
     "RenderPresetUltraQuality",
     "RenderPresetQuality",
@@ -138,6 +126,7 @@ def patch_ini(text: str, updates: dict[str, dict[str, str]]) -> str:
     at the end of the file.
     """
     pending = {sec.lower(): dict(keys) for sec, keys in updates.items()}
+    lookup = {sec: {key.lower(): (key, value) for key, value in keys.items()} for sec, keys in pending.items()}
     section_titles = {sec.lower(): sec for sec in updates}
     out: list[str] = []
     current: str | None = None
@@ -156,16 +145,19 @@ def patch_ini(text: str, updates: dict[str, dict[str, str]]) -> str:
 
     for line in text.splitlines():
         stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
+        header = stripped.split(";", 1)[0].strip()
+        if header.startswith("[") and header.endswith("]"):
             flush(current)
-            current = stripped[1:-1].strip().lower()
+            current = header[1:-1].strip().lower()
             out.append(line)
             continue
-        if current in pending and "=" in stripped and not stripped.startswith((";", "#")):
+        if current in lookup and "=" in stripped and not stripped.startswith((";", "#")):
             key = stripped.split("=", 1)[0].strip()
-            match = next((k for k in pending[current] if k.lower() == key.lower()), None)
+            match = lookup[current].get(key.lower())
             if match is not None:
-                out.append(f"{key}={pending[current].pop(match)}")
+                canonical, value = match
+                pending.get(current, {}).pop(canonical, None)
+                out.append(f"{key}={value}")
                 continue
         out.append(line)
     flush(current)
@@ -314,54 +306,59 @@ def drs_settings_for_selection(selection: OverrideSelection, gpu: GPUInfo) -> di
     return settings
 
 
-def generate_nvidia_nip_xml(game_name: str, exe_name: str, settings: dict[int, int]) -> str:
-    """Generate an NVIDIA Profile Inspector (`.nip`) profile with the given DRS settings."""
-    settings_xml = [
-        "      <ProfileSetting>"
-        f"<SettingNameInfo>{escape(_DRS_SETTING_NAMES.get(sid, ''))}</SettingNameInfo>"
-        f"<SettingID>{sid}</SettingID>"
-        f"<SettingValue>{val}</SettingValue>"
-        "<ValueType>Dword</ValueType>"
-        "</ProfileSetting>"
-        for sid, val in settings.items()
-    ]
-    joined = "\n".join(settings_xml)
-    return (
-        '<?xml version="1.0" encoding="utf-16"?>\n'
-        "<ArrayOfProfile>\n"
-        "  <Profile>\n"
-        f"    <ProfileName>{escape(game_name)}</ProfileName>\n"
-        "    <Executeables>\n"
-        f"      <string>{escape(exe_name.lower())}</string>\n"
-        "    </Executeables>\n"
-        "    <Settings>\n"
-        f"{joined}\n"
-        "    </Settings>\n"
-        "  </Profile>\n"
-        "</ArrayOfProfile>\n"
-    )
+def _heroic_payload(path: Path, app_id: str, env_vars: dict[str, str]) -> bytes:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    app_block = data.setdefault(app_id, {})
+    options = app_block.setdefault("enviromentOptions", [])
+    existing = {item.get("key"): item for item in options}
+    for key, value in env_vars.items():
+        if key in existing:
+            existing[key]["value"] = _merge_env(key, existing[key].get("value"), value)
+        else:
+            options.append({"key": key, "value": value})
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def import_nip_with_profile_inspector(exe: Path, nip_path: Path) -> tuple[bool, str]:
-    """Import a `.nip` into the NVIDIA driver via `nvidiaProfileInspector.exe -silentImport`."""
-    try:
-        proc = subprocess.run(
-            [str(exe), "-silentImport", str(nip_path)],
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
-        if proc.returncode == 0:
-            return True, "perfil importado no driver"
-        return False, f"Profile Inspector retornou código {proc.returncode}"
-    except subprocess.TimeoutExpired:
-        return False, "Profile Inspector não respondeu em 60 s"
-    except OSError as exc:
-        # ERROR_ELEVATION_REQUIRED: the exe asks for admin rights -> ask Windows (UAC)
-        if getattr(exc, "winerror", None) == 740 and hasattr(os, "startfile"):
-            os.startfile(str(exe), "runas", f'-silentImport "{nip_path}"')  # type: ignore[attr-defined]
-            return True, "importação enviada com elevação (confirme o UAC)"
-        return False, f"falha ao executar Profile Inspector: {exc}"
+def _merge_env(key: str, previous: object, value: str) -> str:
+    separators = {"WINEDLLOVERRIDES": ";", "DXVK_NVAPI_DRS_SETTINGS": ","}
+    separator = separators.get(key)
+    if not separator or not isinstance(previous, str) or not previous.strip():
+        return value
+    new_items = value.split(separator)
+    changed = {item.partition("=")[0].strip().casefold() for item in new_items}
+    old_items = []
+    for item in previous.split(separator):
+        names, equals, setting = item.partition("=")
+        aliases = names.split(",") if key == "WINEDLLOVERRIDES" else [names]
+        kept = [alias for alias in aliases if alias.strip() and alias.strip().casefold() not in changed]
+        if kept:
+            old_items.append(",".join(kept) + equals + setting)
+    return separator.join([*old_items, *new_items])
+
+
+def _lutris_payload(path: Path, env_vars: dict[str, str]) -> bytes:
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    data = yaml.load(path.read_text(encoding="utf-8"))
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("A configuração do Lutris deve ser um mapa YAML.")
+    if data.get("system") is None:
+        data["system"] = {}
+    system = data["system"]
+    if not isinstance(system, dict):
+        raise ValueError("A seção system do Lutris deve ser um mapa YAML.")
+    if system.get("env") is None:
+        system["env"] = {}
+    env = system["env"]
+    if not isinstance(env, dict):
+        raise ValueError("A seção system.env do Lutris deve ser um mapa YAML.")
+    for key, value in env_vars.items():
+        env[key] = _merge_env(key, env.get(key), value)
+    output = StringIO()
+    yaml.dump(data, output)
+    return output.getvalue().encode("utf-8")
 
 
 def apply_to_heroic_config(
@@ -370,44 +367,13 @@ def apply_to_heroic_config(
     env_vars: dict[str, str],
     dry_run: bool = False,
 ) -> Path | None:
-    """Inject Proton environment variables into a Heroic GamesConfig JSON file."""
-    games_cfg_dir = heroic_config_dir / "GamesConfig"
-    target = games_cfg_dir / f"{app_id}.json"
-    if not target.exists():
+    target = local_file(heroic_config_dir / "GamesConfig", f"{app_id}.json")
+    if not target.is_file():
         return None
-
-    data: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
-    app_block = data.setdefault(app_id, {})
-    env_list = app_block.setdefault("enviromentOptions", [])
-    existing = {str(item.get("key")): item for item in env_list if isinstance(item, dict)}
-
-    for k, v in env_vars.items():
-        if k in existing:
-            existing[k]["value"] = v
-        else:
-            env_list.append({"key": k, "value": v})
-
+    content = _heroic_payload(target, app_id, env_vars)
     if not dry_run:
-        target.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        atomic_write(target, lambda tmp: tmp.write_bytes(content))
     return target
-
-
-def _indent_of(line: str) -> int:
-    return len(line) - len(line.lstrip(" "))
-
-
-def _block_end(lines: list[str], start: int, parent_indent: int) -> int:
-    """Index after the last line nested deeper than `parent_indent`, starting below `start`."""
-    end = start + 1
-    while end < len(lines):
-        line = lines[end]
-        if line.strip() and not line.lstrip().startswith("#") and _indent_of(line) <= parent_indent:
-            break
-        end += 1
-    # Do not swallow trailing blank lines
-    while end > start + 1 and not lines[end - 1].strip():
-        end -= 1
-    return end
 
 
 def apply_to_lutris_config(
@@ -415,41 +381,11 @@ def apply_to_lutris_config(
     env_vars: dict[str, str],
     dry_run: bool = False,
 ) -> Path | None:
-    """Inject environment variables into `system: env:` of a Lutris game YAML (no YAML deps)."""
-    if not lutris_yaml_path.exists():
+    if not lutris_yaml_path.is_file():
         return None
-
-    lines = lutris_yaml_path.read_text(encoding="utf-8").splitlines()
-    new_entries = [f"    {k}: '{v}'" for k, v in env_vars.items()]
-
-    system_idx = next((i for i, ln in enumerate(lines) if ln.rstrip() == "system:"), None)
-    if system_idx is None:
-        if lines and lines[-1].strip():
-            lines.append("")
-        lines.extend(["system:", "  env:", *new_entries])
-    else:
-        system_end = _block_end(lines, system_idx, 0)
-        env_idx = next(
-            (
-                i
-                for i in range(system_idx + 1, system_end)
-                if lines[i].strip() == "env:" and _indent_of(lines[i]) == 2
-            ),
-            None,
-        )
-        if env_idx is None:
-            lines[system_end:system_end] = ["  env:", *new_entries]
-        else:
-            env_end = _block_end(lines, env_idx, 2)
-            kept = [
-                ln
-                for ln in lines[env_idx + 1 : env_end]
-                if ln.strip().split(":", 1)[0].strip() not in env_vars
-            ]
-            lines[env_idx + 1 : env_end] = kept + new_entries
-
+    content = _lutris_payload(lutris_yaml_path, env_vars)
     if not dry_run:
-        lutris_yaml_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        atomic_write(lutris_yaml_path, lambda tmp: tmp.write_bytes(content))
     return lutris_yaml_path
 
 
@@ -462,13 +398,13 @@ class OverrideEngine:
         backup_manager: BackupManager,
         config_manager: UserConfigManager,
         platform_override: str | None = None,
-        nip_importer: Callable[[Path, Path], tuple[bool, str]] | None = None,
+        drs_session_factory=NvidiaDrsSession,
     ) -> None:
         self.paths = paths
         self.backup = backup_manager
         self.config = config_manager
         self.platform = (platform_override or sys.platform).lower()
-        self.nip_importer = nip_importer or import_nip_with_profile_inspector
+        self.drs_session_factory = drs_session_factory
 
     @property
     def is_windows(self) -> bool:
@@ -486,24 +422,58 @@ class OverrideEngine:
             dirs.append(bundled)
         return dirs
 
+    def _check_game(self, game: GameEntry) -> None:
+        if not game.install_dir.is_dir():
+            raise ValueError("O diretório de instalação do jogo está indisponível.")
+        report = game.anti_cheat
+        if not report.detected:
+            report = scan_anti_cheat(game.install_dir)
+        if report.detected:
+            raise ValueError(f"Operação bloqueada pelo Escudo Anti-Cheat ({', '.join(report.systems)}).")
+
+    def _nukem_proxy(self) -> str:
+        return next(
+            (file.dest_rel for file in self._resolve_nukem() if file.dest_rel in NUKEM_PROXY_NAMES),
+            NUKEM_PROXY_NAMES[0],
+        )
+
+    def preview_proton(self, selection: OverrideSelection, gpu: GPUInfo) -> str:
+        return generate_proton_launch_command(
+            selection, gpu, optiscaler_proxy=self.optiscaler_proxy, nukem_proxy=self._nukem_proxy()
+        )
+
+    @staticmethod
+    def launcher_path(game: GameEntry) -> Path | None:
+        if game.source == "Heroic" and game.store_app_id:
+            config_dir = game.store_metadata.get("heroic_config_dir")
+            if config_dir:
+                if Path(game.store_app_id).name != game.store_app_id or game.store_app_id == "..":
+                    raise ValueError("Identificador de jogo do Heroic inválido.")
+                return local_file(Path(config_dir).resolve() / "GamesConfig", f"{game.store_app_id}.json")
+        if game.source == "Lutris" and game.store_metadata.get("lutris_yaml"):
+            path = Path(game.store_metadata["lutris_yaml"])
+            return local_file(path.parent.resolve(), path.name)
+        return None
+
     def apply_override(
         self,
         game: GameEntry,
         selection: OverrideSelection,
         gpu: GPUInfo,
         dry_run: bool = False,
+        *,
+        apply_launcher: bool = False,
     ) -> EngineResult:
-        """Validate safety/hardware rules and apply (or simulate) the selected presets."""
-        if game.anti_cheat.detected:
-            return EngineResult(
-                success=False,
-                dry_run=dry_run,
-                error=(
-                    f"Operação bloqueada pelo Escudo Anti-Cheat ({', '.join(game.anti_cheat.systems)}). "
-                    "Nenhuma alteração foi feita."
-                ),
-            )
+        try:
+            self._check_game(game)
+            return self._apply_override(game, selection, gpu, dry_run, apply_launcher)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, YAMLError) as exc:
+            return EngineResult(success=False, dry_run=dry_run, error=str(exc))
 
+    def _apply_override(
+        self, game: GameEntry, selection: OverrideSelection, gpu: GPUInfo,
+        dry_run: bool, apply_launcher: bool,
+    ) -> EngineResult:
         sr_preset = get_preset("dlss_sr", selection.dlss_sr_preset)
         rr_preset = get_preset("ray_recon", selection.ray_recon_preset)
         fg_preset = get_preset("frame_gen", selection.frame_gen_mode)
@@ -589,189 +559,173 @@ class OverrideEngine:
             proxy = next((f.dest_rel for f in files if f.dest_rel in NUKEM_PROXY_NAMES), None)
             nukem_proxy = proxy or nukem_proxy
 
-        drs_settings = drs_settings_for_selection(selection, gpu) if self.is_windows else {}
+        drs_settings = (
+            drs_settings_for_selection(selection, gpu) if self.is_windows and not needs_optiscaler else {}
+        )
+        executable = game.executable.resolve() if game.executable is not None else None
+        game_dir = game.install_dir.resolve()
+        if drs_settings and (
+            executable is None or not executable.is_file() or not executable.is_relative_to(game_dir)
+        ):
+            raise ValueError("Selecione o executável do jogo para aplicar o perfil NVIDIA.")
+        deploy_dir = executable.parent if executable is not None else game_dir
+        if not deploy_dir.is_relative_to(game_dir):
+            raise ValueError("O executável está fora do diretório do jogo.")
 
-        # Revert a previous application first so switching modes never leaves stale files
-        if self.backup.has_backup(game.game_id):
-            if dry_run:
-                actions.append(f"{prefix}A configuração aplicada anteriormente seria revertida antes.")
-            else:
-                previous = self.restore_game(
-                    game, dry_run=False, keep_drs_ids=set(drs_settings)
-                )
-                if not previous.success:
-                    return EngineResult(
-                        success=False,
-                        dry_run=dry_run,
-                        error=f"Não foi possível reverter a configuração anterior: {previous.error}",
-                    )
-                actions.extend(previous.actions)
-
-        deploy_dir = game.executable.parent if game.executable else game.install_dir
-        if not deploy_dir.is_relative_to(game.install_dir):
-            deploy_dir = game.install_dir
-
-        dest_names = [f.dest_rel for f in mod_files] + list(generated_files)
-        target_rel_paths: list[str] = []
-        added_rel_paths: list[str] = []
-        for name in dest_names:
-            dest = deploy_dir / name
-            rel = dest.relative_to(game.install_dir).as_posix()
-            (target_rel_paths if dest.exists() else added_rel_paths).append(rel)
-
-        exe_name = game.executable.name if game.executable else f"{game.name}.exe"
-        metadata: dict[str, Any] = {"selection": selection.to_dict()}
-        if drs_settings:
-            metadata["drs_profile"] = {
-                "game_name": game.name,
-                "exe_name": exe_name,
-                "settings": [f"0x{sid:08X}" for sid in drs_settings],
-            }
-
-        if dest_names or drs_settings:
-            if not dry_run:
-                self.backup.create_snapshot(
-                    game_id=game.game_id,
-                    game_name=game.name,
-                    game_dir=game.install_dir,
-                    target_rel_paths=target_rel_paths,
-                    added_rel_paths=added_rel_paths,
-                    extra_metadata=metadata,
-                )
-            actions.append(
-                f"{prefix}Snapshot SHA-256 preparado ({len(target_rel_paths)} originais, {len(added_rel_paths)} novos)."
-            )
-
-        for mod in mod_files:
-            dest_path = deploy_dir / mod.dest_rel
-            if not dry_run:
-                dest_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(mod.source, dest_path)
-            actions.append(f"{prefix}Copiado: {mod.source.name} -> {dest_path}")
-
-        for fname, content in generated_files.items():
-            dest_path = deploy_dir / fname
-            if not dry_run:
-                dest_path.write_text(content, encoding="utf-8")
-            actions.append(f"{prefix}Gerado arquivo de configuração: {dest_path}")
+        names = [file.dest_rel for file in mod_files] + list(generated_files)
+        if len({name.casefold() for name in names}) != len(names):
+            raise ValueError("A release do mod contém arquivos com destinos duplicados.")
+        destinations = {name: local_file(deploy_dir, name) for name in names}
+        for path in destinations.values():
+            local_file(game_dir, path.relative_to(game_dir).as_posix())
 
         proton_cmd = ""
-        if self.is_windows:
-            sys_status = detect_system_graphics_status(platform_override="win32", gpu=gpu)
-            if sys_status.hags_enabled is False and selection.frame_gen_mode != "none":
-                warnings.append(
-                    "HAGS (Agendamento de GPU Acelerado por Hardware) está desativado no Windows. "
-                    "Ative-o em Configurações > Sistema > Tela > Elementos Gráficos para usar Frame Generation."
-                )
-            if drs_settings:
-                self._apply_drs_profile(game, exe_name, drs_settings, dry_run, actions, warnings)
-        else:
-            proton_cmd = generate_proton_launch_command(
-                selection, gpu, optiscaler_proxy=self.optiscaler_proxy, nukem_proxy=nukem_proxy
-            )
-            actions.append(f"{prefix}Comando Proton/DXVK-NVAPI gerado: {proton_cmd}")
-
-        if not dry_run:
-            self.config.set_applied_profile(game.game_id, selection.to_dict())
-            game.applied_profile = selection.to_dict()
-
-        return EngineResult(
-            success=True,
-            dry_run=dry_run,
-            actions=actions,
-            warnings=warnings,
-            proton_launch_command=proton_cmd,
-        )
-
-    def restore_game(
-        self,
-        game: GameEntry,
-        dry_run: bool = False,
-        keep_drs_ids: set[int] | None = None,
-    ) -> EngineResult:
-        """Restore backed-up original DLLs, clean injected files and revert the driver profile.
-
-        `keep_drs_ids` skips resetting driver settings that are about to be re-applied.
-        """
+        launcher = None
         manifest = self.backup.get_manifest(game.game_id)
-        res = self.backup.restore_original(game.game_id, dry_run=dry_run)
-        if not res.success:
-            return EngineResult(success=False, dry_run=dry_run, error=res.message)
-
-        actions = [res.message]
-        warnings: list[str] = []
-        drs_info = manifest.extra_metadata.get("drs_profile") if manifest else None
-        if self.is_windows and isinstance(drs_info, dict):
-            keep = keep_drs_ids or set()
-            reset = {
-                int(sid, 16): 0
-                for sid in drs_info.get("settings", [])
-                if int(sid, 16) not in keep
-            }
-            if reset:
-                self._apply_drs_profile(
-                    game,
-                    str(drs_info.get("exe_name") or f"{game.name}.exe"),
-                    reset,
-                    dry_run,
-                    actions,
-                    warnings,
-                    reverting=True,
-                )
-
-        if not dry_run:
-            self.config.set_applied_profile(game.game_id, None)
-            game.applied_profile = None
-
-        return EngineResult(success=True, dry_run=dry_run, actions=actions, warnings=warnings)
-
-    def _apply_drs_profile(
-        self,
-        game: GameEntry,
-        exe_name: str,
-        settings: dict[int, int],
-        dry_run: bool,
-        actions: list[str],
-        warnings: list[str],
-        reverting: bool = False,
-    ) -> None:
-        prefix = "[DRY-RUN] " if dry_run else ""
-        suffix = "_restore" if reverting else ""
-        nip_path = self.paths.config_dir / "profiles" / f"{game.game_id}{suffix}.nip"
-        if not dry_run:
-            nip_path.parent.mkdir(parents=True, exist_ok=True)
-            nip_path.write_text(
-                generate_nvidia_nip_xml(game.name, exe_name, settings), encoding="utf-16"
-            )
-        verb = "de reversão" if reverting else "NVIDIA DRS"
-        actions.append(f"{prefix}Perfil {verb} gerado em {nip_path}")
-
-        inspector = self._find_profile_inspector()
-        if inspector is None:
-            warnings.append(
-                f"{PROFILE_INSPECTOR_EXE} não encontrado em mods_repo: o perfil NÃO foi aplicado ao driver. "
-                f"Coloque o NVIDIA Profile Inspector em '{self.paths.mods_repo_dir / PROFILE_INSPECTOR_SUBDIR}' "
-                f"ou importe manualmente '{nip_path.name}'."
-            )
-            return
-        if dry_run:
-            actions.append(f"{prefix}Perfil seria importado no driver via {inspector.name} -silentImport")
-            return
-        ok, detail = self.nip_importer(inspector, nip_path)
-        if ok:
-            actions.append(f"Driver NVIDIA: {detail} ({inspector.name}).")
+        if self.is_windows:
+            if apply_launcher:
+                raise ValueError("A integração Heroic/Lutris está disponível no Linux.")
+            status = detect_system_graphics_status(platform_override="win32", gpu=gpu)
+            if status.hags_enabled is False and selection.frame_gen_mode != "none":
+                warnings.append("HAGS está desativado no Windows. Alguns modos de Frame Generation o exigem.")
         else:
-            warnings.append(f"Driver NVIDIA: {detail}. Importe '{nip_path}' manualmente.")
+            env_vars = generate_proton_env_vars(selection, gpu, self.optiscaler_proxy, nukem_proxy)
+            proton_cmd = generate_proton_launch_command(selection, gpu, self.optiscaler_proxy, nukem_proxy)
+            actions.append(f"{prefix}Comando Proton: {proton_cmd}")
+            previously_managed = bool(manifest and manifest.extra_metadata.get("launcher"))
+            if apply_launcher or previously_managed:
+                path = self.launcher_path(game)
+                if path is None or (not path.is_file() and not previously_managed):
+                    raise ValueError("Arquivo de configuração do launcher indisponível para este jogo.")
+                source = (
+                    self.backup.game_backup_dir(game.game_id) / "launcher.original"
+                    if previously_managed else path
+                )
+                if game.source == "Heroic":
+                    content = _heroic_payload(source, str(game.store_app_id), env_vars)
+                else:
+                    content = _lutris_payload(source, env_vars)
+                launcher = (path, content)
+                actions.append(f"{prefix}Configuração de {game.source}: {path}")
 
-    def _find_profile_inspector(self) -> Path | None:
-        for base in self._mod_search_dirs():
-            for candidate in (
-                base / PROFILE_INSPECTOR_EXE,
-                base / PROFILE_INSPECTOR_SUBDIR / PROFILE_INSPECTOR_EXE,
-            ):
-                if candidate.is_file():
-                    return candidate
-        return None
+        if self.backup.has_backup(game.game_id):
+            previous = self.restore_game(game, dry_run=dry_run)
+            if not previous.success:
+                raise ValueError(f"Não foi possível reverter a configuração anterior: {previous.error}")
+            actions.extend(previous.actions)
+            warnings.extend(previous.warnings)
+
+        if drs_settings:
+            actions.append(f"{prefix}Perfil do driver NVIDIA para {executable.name}.")
+        actions.extend(f"{prefix}Copiado: {mod.source.name} -> {destinations[mod.dest_rel]}" for mod in mod_files)
+        actions.extend(f"{prefix}Gerado: {destinations[name]}" for name in generated_files)
+
+        has_changes = bool(destinations or drs_settings or launcher)
+        if not has_changes and not actions:
+            actions.append(f"{prefix}Nenhuma alteração necessária para esta seleção.")
+        if dry_run:
+            return EngineResult(True, True, actions, warnings, proton_cmd)
+        if not has_changes:
+            if game.applied_profile is not None:
+                self.config.set_applied_profile(game.game_id, None)
+                game.applied_profile = None
+            return EngineResult(True, False, actions, warnings, proton_cmd)
+
+        existing_files = []
+        added_files = []
+        for dest in destinations.values():
+            (existing_files if dest.exists() else added_files).append(dest.relative_to(game_dir).as_posix())
+
+        backup_written = False
+        driver_save_attempted = False
+        try:
+            with ExitStack() as stack:
+                metadata: dict[str, Any] = {"selection": selection.to_dict()}
+                drs = None
+                if drs_settings:
+                    drs = stack.enter_context(self.drs_session_factory())
+                    metadata["drs_baseline"] = drs.stage(
+                        executable, f"Universal Upscale Studio ({game.game_id})", drs_settings
+                    )
+                self.backup.create_snapshot(
+                    game.game_id, game.name, game_dir, existing_files, added_files, metadata, launcher
+                )
+                backup_written = True
+                for mod in mod_files:
+                    atomic_write(destinations[mod.dest_rel], lambda tmp, src=mod.source: shutil.copy2(src, tmp))
+                for name, content in generated_files.items():
+                    atomic_write(
+                        destinations[name], lambda tmp, text=content: tmp.write_text(text, encoding="utf-8")
+                    )
+                if launcher:
+                    path, data = launcher
+                    atomic_write(path, lambda tmp: tmp.write_bytes(data))
+                if drs:
+                    driver_save_attempted = True
+                    drs.save()
+                self.config.set_applied_profile(game.game_id, selection.to_dict())
+                game.applied_profile = selection.to_dict()
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            if backup_written:
+                rollback = self._restore_game(game, False, restore_driver=driver_save_attempted)
+                if not rollback.success:
+                    return EngineResult(
+                        False, False, error=f"{exc}. Reversão pendente: {rollback.error}"
+                    )
+                return EngineResult(False, False, error=f"{exc}. Arquivos revertidos ao estado original.")
+            raise
+
+        return EngineResult(True, False, actions, warnings, proton_cmd)
+
+    def restore_game(self, game: GameEntry, dry_run: bool = False) -> EngineResult:
+        try:
+            self._check_game(game)
+            return self._restore_game(game, dry_run)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return EngineResult(False, dry_run, error=str(exc))
+
+    def _restore_game(
+        self, game: GameEntry, dry_run: bool, *, restore_driver: bool = True
+    ) -> EngineResult:
+        manifest = self.backup.get_manifest(game.game_id)
+        metadata = manifest.extra_metadata if manifest else {}
+        baseline = metadata.get("drs_baseline")
+        warnings = []
+        launcher_path = self.launcher_path(game) if metadata.get("launcher") else None
+        if self.is_windows and metadata.get("drs_profile") and not baseline:
+            warnings.append(
+                "O backup antigo não inclui os valores anteriores do perfil NVIDIA. "
+                "Confira o perfil no driver para restaurar esses valores manualmente."
+            )
+        try:
+            with ExitStack() as stack:
+                drs = None
+                if baseline and restore_driver:
+                    if not self.is_windows:
+                        raise ValueError("Restaure o perfil NVIDIA no Windows.")
+                    executable = Path(baseline["executable"]).resolve()
+                    if not executable.is_relative_to(game.install_dir.resolve()) or not all(
+                        int(setting) in _DRS_MANAGED_IDS for setting in baseline["values"]
+                    ):
+                        raise ValueError("O backup NVIDIA inclui opções ou caminhos inesperados.")
+                    if not dry_run:
+                        drs = stack.enter_context(self.drs_session_factory())
+                        drs.stage_restore(baseline)
+                result = self.backup.restore_original(
+                    game.game_id, dry_run, expected_game_dir=game.install_dir,
+                    launcher_path=launcher_path, discard=False,
+                )
+                if not result.success:
+                    return EngineResult(False, dry_run, error=result.message)
+                if drs:
+                    drs.save()
+                if not dry_run:
+                    self.config.set_applied_profile(game.game_id, None)
+                    game.applied_profile = None
+                    self.backup.discard(game.game_id)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return EngineResult(False, dry_run, error=str(exc))
+        return EngineResult(True, dry_run, actions=[result.message], warnings=warnings)
 
     def _resolve_optiscaler(self, proxy_name: str) -> tuple[list[ModFile], str | None]:
         """Locate an OptiScaler release; `OptiScaler.dll` is deployed renamed to `proxy_name`.
@@ -803,7 +757,9 @@ class OverrideEngine:
     def _resolve_nukem(self) -> list[ModFile]:
         """Locate dlssg-to-fsr3 ("Universal" install: main DLL + one generic proxy DLL)."""
         for base in self._mod_search_dirs():
-            for folder in (base / NUKEM_SUBDIR, base):
+            release = base / NUKEM_SUBDIR
+            variants = [f"dll_{_dll_stem(name)}" for name in NUKEM_PROXY_NAMES]
+            for folder in (release, *(release / variant for variant in variants), base):
                 main_dll = folder / NUKEM_DLL
                 if not main_dll.is_file():
                     continue

@@ -9,10 +9,12 @@ import re
 import sqlite3
 import struct
 import sys
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from core.backup import atomic_write
 from core.paths import AppPaths
 from core.security import AntiCheatReport, scan_anti_cheat
 
@@ -123,13 +125,10 @@ def find_upscaler_dlls(game_dir: Path, max_depth: int = 5) -> list[UpscalerDLL]:
 
     found: list[UpscalerDLL] = []
     seen_names: set[str] = set()
-    base_parts = len(game_dir.resolve().parts)
-
     for root, dirs, files in os.walk(game_dir):
         root_path = Path(root)
-        if len(root_path.resolve().parts) - base_parts > max_depth:
+        if len(root_path.relative_to(game_dir).parts) >= max_depth:
             dirs[:] = []
-            continue
         for fname in files:
             low = fname.lower()
             if low in UPSCALER_DLL_NAMES:
@@ -155,14 +154,11 @@ def find_primary_executable(game_dir: Path, max_depth: int = 3) -> Path | None:
         return None
 
     candidates: list[tuple[int, Path]] = []
-    base_parts = len(game_dir.resolve().parts)
-
     for root, dirs, files in os.walk(game_dir):
         root_path = Path(root)
-        depth = len(root_path.resolve().parts) - base_parts
-        if depth > max_depth:
+        depth = len(root_path.relative_to(game_dir).parts)
+        if depth >= max_depth:
             dirs[:] = []
-            continue
         for fname in files:
             if not fname.lower().endswith(".exe"):
                 continue
@@ -179,7 +175,7 @@ def find_primary_executable(game_dir: Path, max_depth: int = 3) -> Path | None:
 
     if not candidates:
         return None
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    candidates.sort(key=lambda pair: (-pair[0], str(pair[1]).casefold()))
     return candidates[0][1]
 
 
@@ -271,10 +267,13 @@ def scan_steam_libraries(steam_roots: list[Path]) -> list[GameEntry]:
             appid = str(state.get("appid") or "").strip()
             if not name or not installdir_name:
                 continue
-            if "steamworks common redistributables" in name.lower() or "proton" in name.lower():
+            install_name = Path(installdir_name)
+            if install_name.anchor or len(install_name.parts) != 1 or install_name.name == "..":
+                continue
+            if name.casefold().startswith(("steamworks common redistributables", "proton ", "steam linux runtime")):
                 continue
             install_dir = steamapps / "common" / installdir_name
-            if not install_dir.exists():
+            if not install_dir.is_dir():
                 continue
             games.append(
                 _build_game_entry(
@@ -297,16 +296,18 @@ def scan_epic_manifests(manifests_dir: Path) -> list[GameEntry]:
             data = json.loads(item_file.read_text(encoding="utf-8", errors="ignore"))
         except (OSError, json.JSONDecodeError):
             continue
+        if not isinstance(data, dict):
+            continue
         name = str(data.get("DisplayName") or "").strip()
         install_loc = str(data.get("InstallLocation") or "").strip()
         if not name or not install_loc:
             continue
         install_dir = Path(install_loc)
-        if not install_dir.exists():
+        if not install_dir.is_dir():
             continue
         launch_exe = str(data.get("LaunchExecutable") or "").strip()
         exe_path = (install_dir / launch_exe) if launch_exe else None
-        if exe_path and not exe_path.exists():
+        if exe_path and (not exe_path.is_file() or not exe_path.resolve().is_relative_to(install_dir.resolve())):
             exe_path = None
         games.append(
             _build_game_entry(
@@ -374,7 +375,11 @@ def scan_xbox_gamepass_windows() -> list[GameEntry]:
         xbox_root = Path(f"{letter}:\\XboxGames")
         if not xbox_root.exists():
             continue
-        for entry in xbox_root.iterdir():
+        try:
+            entries = list(xbox_root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
             if not entry.is_dir():
                 continue
             content_dir = entry / "Content"
@@ -390,7 +395,7 @@ def scan_xbox_gamepass_windows() -> list[GameEntry]:
 
 
 def scan_heroic_linux(heroic_config_dir: Path) -> list[GameEntry]:
-    """Scan Heroic Games Launcher (Legendary, GOG, Sideload) on Linux."""
+    """Scan Heroic Games Launcher installations from Legendary, GOG and Sideload."""
     if not heroic_config_dir.exists():
         return []
     games: list[GameEntry] = []
@@ -404,14 +409,20 @@ def scan_heroic_linux(heroic_config_dir: Path) -> list[GameEntry]:
                 for app_id, info in data.items():
                     if not isinstance(info, dict):
                         continue
-                    install_path = Path(str(info.get("install_path") or ""))
+                    location = info.get("install_path")
+                    if not isinstance(location, str) or not location:
+                        continue
+                    install_path = Path(location)
                     title = str(info.get("title") or "").strip()
-                    if title and install_path.exists():
+                    if title and install_path.is_absolute() and install_path.is_dir():
+                        launch_path = info.get("executable")
+                        exe = install_path / launch_path if isinstance(launch_path, str) else None
                         games.append(
                             _build_game_entry(
                                 name=title,
                                 source="Heroic",
                                 install_dir=install_path,
+                                executable=exe if exe is not None and exe.is_file() else None,
                                 store_app_id=str(app_id),
                                 store_metadata={
                                     "heroic_config_dir": str(heroic_config_dir),
@@ -431,9 +442,12 @@ def scan_heroic_linux(heroic_config_dir: Path) -> list[GameEntry]:
             for info in items:
                 if not isinstance(info, dict):
                     continue
-                install_path = Path(str(info.get("install_path") or ""))
+                location = info.get("install_path")
+                if not isinstance(location, str) or not location:
+                    continue
+                install_path = Path(location)
                 title = str(info.get("appName") or install_path.name)
-                if install_path.exists():
+                if install_path.is_absolute() and install_path.is_dir():
                     games.append(
                         _build_game_entry(
                             name=title,
@@ -449,6 +463,31 @@ def scan_heroic_linux(heroic_config_dir: Path) -> list[GameEntry]:
         except (OSError, json.JSONDecodeError):
             pass
 
+    sideload_file = heroic_config_dir / "sideload_apps" / "library.json"
+    try:
+        sideload_data = json.loads(sideload_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        sideload_data = {}
+    for info in sideload_data.get("games", []) if isinstance(sideload_data, dict) else []:
+        if not isinstance(info, dict) or info.get("is_installed") is False:
+            continue
+        install = info.get("install")
+        if not isinstance(install, dict):
+            continue
+        launch_path = Path(str(install.get("executable") or ""))
+        install_path = Path(str(install.get("install_path") or launch_path.parent))
+        if not install_path.is_absolute() or not install_path.is_dir():
+            continue
+        exe = install_path / launch_path
+        games.append(_build_game_entry(
+            name=str(info.get("title") or install_path.name),
+            source="Heroic",
+            install_dir=install_path,
+            executable=exe if exe.is_file() else None,
+            store_app_id=str(info.get("app_name") or "") or None,
+            store_metadata={"heroic_config_dir": str(heroic_config_dir), "runner": "sideload"},
+        ))
+
     return games
 
 
@@ -458,19 +497,21 @@ def scan_lutris_linux(lutris_data_dir: Path, lutris_config_dir: Path) -> list[Ga
     pga_db = lutris_data_dir / "pga.db"
     if pga_db.exists():
         try:
-            conn = sqlite3.connect(str(pga_db))
-            cur = conn.cursor()
-            cur.execute("SELECT id, name, slug, directory, configpath FROM games WHERE installed = 1")
-            for row in cur.fetchall():
+            with closing(sqlite3.connect(f"{pga_db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+                rows = conn.execute(
+                    "SELECT id, name, slug, directory, configpath FROM games WHERE installed = 1"
+                ).fetchall()
+            for row in rows:
                 game_db_id, name, slug, directory, configpath = row
                 if not directory:
                     continue
                 install_dir = Path(str(directory))
-                if not install_dir.exists():
+                if not install_dir.is_absolute() or not install_dir.is_dir():
                     continue
-                yaml_path = (
-                    lutris_config_dir / "games" / f"{configpath}.yml" if configpath else None
-                )
+                config_name = Path(str(configpath or ""))
+                yaml_path = None
+                if not config_name.anchor and len(config_name.parts) == 1 and config_name.name != "..":
+                    yaml_path = lutris_config_dir / "games" / f"{config_name.name}.yml"
                 games.append(
                     _build_game_entry(
                         name=str(name or slug or install_dir.name),
@@ -480,7 +521,6 @@ def scan_lutris_linux(lutris_data_dir: Path, lutris_config_dir: Path) -> list[Ga
                         store_metadata={"lutris_yaml": str(yaml_path) if yaml_path else ""},
                     )
                 )
-            conn.close()
         except sqlite3.Error:
             pass
     return games
@@ -492,41 +532,28 @@ def scan_custom_folder(folder: Path, max_depth: int = 3) -> list[GameEntry]:
         return []
 
     found_games: list[GameEntry] = []
-    # Check if the folder itself is a game directory
-    direct_dlls = find_upscaler_dlls(folder, max_depth=2)
-    direct_exe = find_primary_executable(folder, max_depth=1)
-    if direct_dlls or direct_exe:
-        found_games.append(
-            _build_game_entry(
-                name=folder.name,
-                source="Pasta Custom",
-                install_dir=folder,
-                executable=direct_exe,
+    containers = {"bin", "binaries", "win64", "win32", "x64", "plugins", "engine"}
+    for directory, dirs, _ in os.walk(folder):
+        root = Path(directory)
+        depth = len(root.relative_to(folder).parts)
+        direct_exe = find_primary_executable(root, max_depth=0)
+        has_game_files = direct_exe is not None or bool(find_upscaler_dlls(root, max_depth=0))
+        if not has_game_files:
+            has_game_files = any(
+                find_primary_executable(root / child) or find_upscaler_dlls(root / child)
+                for child in dirs if child.casefold() in containers and not (root / child).is_symlink()
             )
-        )
-        return found_games
-
-    # Otherwise inspect immediate child directories as individual games
-    for child in sorted(folder.iterdir()):
-        if not child.is_dir():
-            continue
-        dlls = find_upscaler_dlls(child, max_depth=max_depth)
-        exe = find_primary_executable(child, max_depth=max_depth)
-        if dlls or exe:
-            found_games.append(
-                _build_game_entry(
-                    name=child.name,
-                    source="Pasta Custom",
-                    install_dir=child,
-                    executable=exe,
-                )
-            )
+        if has_game_files:
+            found_games.append(_build_game_entry(root.name, "Pasta Custom", root))
+            dirs.clear()
+        elif depth >= max_depth:
+            dirs.clear()
     return found_games
 
 
 def scan_single_executable(exe_path: Path) -> GameEntry | None:
     """Create a GameEntry from a user-selected standalone executable."""
-    if not exe_path.exists() or not exe_path.is_file():
+    if exe_path.suffix.casefold() != ".exe" or not exe_path.is_file():
         return None
     install_dir = exe_path.parent
     return _build_game_entry(
@@ -546,7 +573,9 @@ def _build_game_entry(
     store_metadata: dict[str, Any] | None = None,
 ) -> GameEntry:
     resolved_dir = install_dir.resolve()
-    exe = executable or find_primary_executable(resolved_dir)
+    exe = executable.resolve() if executable else None
+    if exe is None or not exe.is_relative_to(resolved_dir):
+        exe = find_primary_executable(resolved_dir)
     dlls = find_upscaler_dlls(resolved_dir)
     ac_report = scan_anti_cheat(resolved_dir)
     return GameEntry(
@@ -586,9 +615,8 @@ class UserConfigManager:
 
     def save(self) -> None:
         self.config_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.config_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.config_file)
+        payload = json.dumps(self.data, indent=2, ensure_ascii=False)
+        atomic_write(self.config_file, lambda tmp: tmp.write_text(payload, encoding="utf-8"))
 
     @property
     def custom_folders(self) -> list[str]:
@@ -625,11 +653,16 @@ class UserConfigManager:
 
     def set_applied_profile(self, game_id: str, profile: dict[str, str] | None) -> None:
         profiles = self.data.setdefault("applied_profiles", {})
+        before = profiles.copy()
         if profile is None:
             profiles.pop(game_id, None)
         else:
             profiles[game_id] = profile
-        self.save()
+        try:
+            self.save()
+        except OSError:
+            self.data["applied_profiles"] = before
+            raise
 
 
 class GameLibraryScanner:
@@ -651,24 +684,30 @@ class GameLibraryScanner:
             raw_games.extend(scan_xbox_gamepass_windows())
         else:
             home = Path.home()
+            data_home = Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share")
+            config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+            flatpak = home / ".var" / "app"
             raw_games.extend(
-                scan_steam_libraries([home / ".local" / "share" / "Steam", home / ".steam" / "steam"])
+                scan_steam_libraries([
+                    data_home / "Steam", home / ".steam" / "steam",
+                    flatpak / "com.valvesoftware.Steam" / "data" / "Steam",
+                ])
             )
-            raw_games.extend(scan_heroic_linux(home / ".config" / "heroic"))
+            raw_games.extend(scan_heroic_linux(config_home / "heroic"))
+            raw_games.extend(scan_heroic_linux(flatpak / "com.heroicgameslauncher.hgl" / "config" / "heroic"))
             raw_games.extend(
                 scan_lutris_linux(
-                    home / ".local" / "share" / "lutris",
-                    home / ".config" / "lutris",
+                    data_home / "lutris",
+                    config_home / "lutris",
                 )
             )
+            lutris_flatpak = flatpak / "net.lutris.Lutris"
+            raw_games.extend(scan_lutris_linux(
+                lutris_flatpak / "data" / "lutris", lutris_flatpak / "config" / "lutris",
+            ))
 
         for folder_str in self.config.custom_folders:
             raw_games.extend(scan_custom_folder(Path(folder_str)))
-
-        for exe_str in self.config.custom_executables:
-            entry = scan_single_executable(Path(exe_str))
-            if entry is not None:
-                raw_games.append(entry)
 
         # Deduplicate by resolved install_dir and attach persisted profiles
         deduped: dict[Path, GameEntry] = {}
@@ -676,6 +715,20 @@ class GameLibraryScanner:
             if game.install_dir not in deduped:
                 game.applied_profile = self.config.get_applied_profile(game.game_id)
                 deduped[game.install_dir] = game
+
+        for exe_str in self.config.custom_executables:
+            entry = scan_single_executable(Path(exe_str))
+            if entry is None:
+                continue
+            containing_games = (
+                game for root, game in deduped.items() if entry.install_dir.is_relative_to(root)
+            )
+            existing = max(containing_games, key=lambda game: len(game.install_dir.parts), default=None)
+            if existing is not None:
+                existing.executable = entry.executable
+            else:
+                entry.applied_profile = self.config.get_applied_profile(entry.game_id)
+                deduped[entry.install_dir] = entry
 
         return sorted(deduped.values(), key=lambda g: g.name.lower())
 
