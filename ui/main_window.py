@@ -8,7 +8,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -64,6 +64,24 @@ from ui.widgets import (
 )
 
 
+class _LibraryScanWorker(QObject):
+    """Runs the (disk-heavy) library scan off the GUI thread."""
+
+    finished = Signal(list)
+    failed = Signal(str)
+
+    def __init__(self, scanner: GameLibraryScanner, platform: str) -> None:
+        super().__init__()
+        self._scanner = scanner
+        self._platform = platform
+
+    def run(self) -> None:
+        try:
+            self.finished.emit(self._scanner.scan_all(platform_override=self._platform))
+        except Exception as exc:  # noqa: BLE001 - surfaced in the log console
+            self.failed.emit(str(exc))
+
+
 class MainWindow(QMainWindow):
     """Primary desktop window for game scanning, live preset inspection, and override execution."""
 
@@ -93,6 +111,8 @@ class MainWindow(QMainWindow):
         self.games: list[GameEntry] = []
         self.filtered_games: list[GameEntry] = []
         self.selected_game: GameEntry | None = None
+        self._scan_thread: QThread | None = None
+        self._scan_worker: _LibraryScanWorker | None = None
 
         self.setWindowTitle("Universal Upscale & FrameGen Studio")
         self.resize(1340, 820)
@@ -312,16 +332,60 @@ class MainWindow(QMainWindow):
         self.inspector_card.update_inspection(focused_map[focus_category], self.gpu, (sr, fg, rr))
 
         if not self.platform.startswith("win"):
-            cmd = generate_proton_launch_command(sel, self.gpu)
+            cmd = generate_proton_launch_command(
+                sel, self.gpu, optiscaler_proxy=self.engine.optiscaler_proxy
+            )
             allow_apply = bool(
                 self.selected_game and self.selected_game.source in ("Heroic", "Lutris")
             )
             self.proton_box.set_command(cmd, allow_launcher_apply=allow_apply)
 
     def refresh_library(self) -> None:
-        self.games = self.scanner.scan_all(platform_override=self.platform)
+        """Start a background library scan; the table is refreshed when it finishes."""
+        if self._scan_thread is not None:
+            return
+        self.rescan_btn.setEnabled(False)
+        self.add_folder_btn.setEnabled(False)
+        self.add_exe_btn.setEnabled(False)
+        self.log("Varrendo bibliotecas de jogos...")
+
+        thread = QThread(self)
+        worker = _LibraryScanWorker(self.scanner, self.platform)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_scan_finished)
+        worker.failed.connect(self._on_scan_failed)
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(self._on_scan_thread_done)
+        self._scan_thread = thread
+        self._scan_worker = worker
+        thread.start()
+
+    def _on_scan_finished(self, games: list) -> None:
+        self.games = games
         self._filter_games_table()
         self.log(f"Varredura concluída: {len(self.games)} jogo(s) encontrado(s).")
+
+    def _on_scan_failed(self, message: str) -> None:
+        self.log(f"ERRO na varredura: {message}")
+
+    def _on_scan_thread_done(self) -> None:
+        if self._scan_thread is not None:
+            self._scan_thread.deleteLater()
+        if self._scan_worker is not None:
+            self._scan_worker.deleteLater()
+        self._scan_thread = None
+        self._scan_worker = None
+        self.rescan_btn.setEnabled(True)
+        self.add_folder_btn.setEnabled(True)
+        self.add_exe_btn.setEnabled(True)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if self._scan_thread is not None:
+            self._scan_thread.quit()
+            self._scan_thread.wait(5000)
+        super().closeEvent(event)
 
     def set_games_for_testing(self, games: list[GameEntry]) -> None:
         self.games = games
@@ -447,6 +511,8 @@ class MainWindow(QMainWindow):
         if res.success:
             for action in res.actions:
                 self.log(action)
+            for warning in res.warnings:
+                self.log(f"AVISO: {warning}")
             if not dry_run:
                 self._filter_games_table()
                 self.restore_btn.setEnabled(False)
@@ -457,7 +523,9 @@ class MainWindow(QMainWindow):
         if self.selected_game is None:
             return
         dry_run = self.dry_run_checkbox.isChecked()
-        env_vars = generate_proton_env_vars(self.current_selection(), self.gpu)
+        env_vars = generate_proton_env_vars(
+            self.current_selection(), self.gpu, optiscaler_proxy=self.engine.optiscaler_proxy
+        )
         meta = self.selected_game.store_metadata
         if self.selected_game.source == "Heroic" and self.selected_game.store_app_id:
             cfg_dir = Path(meta.get("heroic_config_dir", str(Path.home() / ".config" / "heroic")))

@@ -53,7 +53,6 @@ class SystemGraphicsStatus:
 
 
 _RTX_SERIES_RE = re.compile(r"\bRTX\s*(?:PRO\s*)?(\d{4})\b", re.IGNORECASE)
-_QUADRO_RTX_RE = re.compile(r"\b(?:Quadro\s*)?RTX\s*(\d{4})\b", re.IGNORECASE)
 
 
 def classify_gpu_tier(model: str, vendor: str = "") -> GPUTier:
@@ -72,7 +71,18 @@ def classify_gpu_tier(model: str, vendor: str = "") -> GPUTier:
     if is_amd_or_intel and "NVIDIA" not in upper_model and "GEFORCE" not in upper_model:
         return GPUTier.AMD_INTEL_GENERIC
 
-    match = _RTX_SERIES_RE.search(upper_model) or _QUADRO_RTX_RE.search(upper_model)
+    # Workstation naming: "RTX PRO 6000 Blackwell", "RTX 2000 Ada Generation",
+    # "RTX A4000" (Ampere) and "Quadro RTX 4000" (Turing) do not follow GeForce numbering.
+    if "BLACKWELL" in upper_model:
+        return GPUTier.NVIDIA_BLACKWELL
+    if "ADA GENERATION" in upper_model or re.search(r"\bRTX\s*\d{4}\s*ADA\b", upper_model):
+        return GPUTier.NVIDIA_ADA
+    if "QUADRO" in upper_model and "RTX" in upper_model:
+        return GPUTier.NVIDIA_TURING_AMPERE
+    if re.search(r"\bRTX\s*A\d{3,4}\b", upper_model):
+        return GPUTier.NVIDIA_TURING_AMPERE
+
+    match = _RTX_SERIES_RE.search(upper_model)
     if match:
         series_num = int(match.group(1))
         if 5000 <= series_num < 6000:
@@ -81,12 +91,6 @@ def classify_gpu_tier(model: str, vendor: str = "") -> GPUTier:
             return GPUTier.NVIDIA_ADA
         if 2000 <= series_num < 4000:
             return GPUTier.NVIDIA_TURING_AMPERE
-
-    # Workstation Ada / Blackwell naming fallback
-    if "BLACKWELL" in upper_model or "B100" in upper_model or "B200" in upper_model:
-        return GPUTier.NVIDIA_BLACKWELL
-    if "ADA" in upper_model and "NVIDIA" in (upper_model + " " + upper_vendor):
-        return GPUTier.NVIDIA_ADA
 
     return GPUTier.AMD_INTEL_GENERIC
 
@@ -279,14 +283,54 @@ def _probe_windows_wmi() -> GPUInfo | None:
     return None
 
 
+_DISPLAY_CLASS_KEY = (
+    r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+)
+
+
+def _windows_registry_vram_bytes() -> dict[str, int]:
+    """Map adapter description -> VRAM bytes from `HardwareInformation.qwMemorySize`.
+
+    WMI `AdapterRAM` is a 32-bit field and reports at most 4 GB.
+    """
+    result: dict[str, int] = {}
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return result
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DISPLAY_CLASS_KEY) as root:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(root, idx)
+                except OSError:
+                    break
+                idx += 1
+                try:
+                    with winreg.OpenKey(root, sub_name) as sub:
+                        desc, _ = winreg.QueryValueEx(sub, "DriverDesc")
+                        size, _ = winreg.QueryValueEx(sub, "HardwareInformation.qwMemorySize")
+                except OSError:
+                    continue
+                if isinstance(size, bytes):
+                    size = int.from_bytes(size[:8], "little")
+                if isinstance(size, int) and size > 0:
+                    result[str(desc).strip().lower()] = size
+    except OSError:
+        pass
+    return result
+
+
 def _select_best_windows_controller(items: list[dict]) -> GPUInfo | None:
     scored: list[tuple[int, GPUInfo]] = []
+    registry_vram = _windows_registry_vram_bytes()
     for item in items:
         name = str(item.get("Name") or "").strip()
         if not name:
             continue
         vendor = str(item.get("AdapterCompatibility") or "Unknown").strip()
-        ram_bytes = int(item.get("AdapterRAM") or 0)
+        ram_bytes = registry_vram.get(name.lower()) or int(item.get("AdapterRAM") or 0)
         vram_mb = max(0, ram_bytes // (1024 * 1024))
         driver = str(item.get("DriverVersion") or "Desconhecido").strip()
         info = build_gpu_info(

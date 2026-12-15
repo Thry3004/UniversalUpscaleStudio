@@ -50,3 +50,16 @@ def test_live_detect_gpu_returns_valid_info() -> None:
     gpu = detect_gpu()
     assert gpu.model
     assert isinstance(gpu.tier, GPUTier)
+
+
+def test_classify_workstation_naming() -> None:
+    from core.gpu_detector import GPUTier, classify_gpu_tier
+
+    assert classify_gpu_tier("NVIDIA RTX A4000", "NVIDIA") == GPUTier.NVIDIA_TURING_AMPERE
+    assert classify_gpu_tier("Quadro RTX 4000", "NVIDIA") == GPUTier.NVIDIA_TURING_AMPERE
+    assert classify_gpu_tier("NVIDIA RTX 2000 Ada Generation", "NVIDIA") == GPUTier.NVIDIA_ADA
+    assert (
+        classify_gpu_tier("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "NVIDIA")
+        == GPUTier.NVIDIA_BLACKWELL
+    )
+    assert classify_gpu_tier("NVIDIA GeForce RTX 5080", "NVIDIA") == GPUTier.NVIDIA_BLACKWELL

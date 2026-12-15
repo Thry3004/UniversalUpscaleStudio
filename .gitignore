@@ -27,10 +27,8 @@ src/
 backups/
 config/
 logs/
-mods_repo/*.dll
-mods_repo/*.ini
-mods_repo/*.asi
-mods_repo/*.so
+# (everything inside mods_repo, including extracted release folders, except its docs)
+mods_repo/*
 !mods_repo/README.md
 !mods_repo/.gitkeep
 

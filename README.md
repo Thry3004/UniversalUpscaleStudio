@@ -48,8 +48,16 @@ UniversalUpscaleStudio/
 
 Por questões de licença, este repositório **não distribui** DLLs proprietárias ou binários de terceiros. Baixe os arquivos das fontes oficiais e coloque-os em `mods_repo/` (ou clique em **Abrir mods_repo** na barra superior do aplicativo):
 
-- **OptiScaler** (`OptiScaler.dll`, `dxgi.dll`, `winmm.dll`): [GitHub - cdozdil/OptiScaler](https://github.com/cdozdil/OptiScaler/releases)
-- **dlssg-to-fsr3 (Nukem9)** (`dlssg_to_fsr3_amd_is_better.dll`, `nvngx.dll`): [GitHub - Nukem9/dlssg-to-fsr3](https://github.com/Nukem9/dlssg-to-fsr3/releases) / [Nexus Mods](https://www.nexusmods.com/site/mods/738)
+```
+mods_repo/
+├── OptiScaler/               # release do OptiScaler extraída inteira (precisa de OptiScaler.dll)
+├── dlssg-to-fsr3/            # dlssg_to_fsr3_amd_is_better.dll + version.dll (ou winhttp.dll / dbghelp.dll)
+└── nvidiaProfileInspector/   # nvidiaProfileInspector.exe (Windows: aplica o perfil DLSS no driver)
+```
+
+- **OptiScaler**: [GitHub - optiscaler/OptiScaler](https://github.com/optiscaler/OptiScaler/releases). Todos os arquivos são copiados ao lado do `.exe` do jogo e `OptiScaler.dll` é renomeado para `dxgi.dll` (ajustável via `"optiscaler_proxy"` no `config.json`). O `OptiScaler.ini` da release é usado como modelo e só as chaves de upscaler, FG e presets são alteradas.
+- **dlssg-to-fsr3 (Nukem9)**: [GitHub - Nukem9/dlssg-to-fsr3](https://github.com/Nukem9/dlssg-to-fsr3/releases) / [Nexus Mods](https://www.nexusmods.com/site/mods/738). Instalação "Universal"; só funciona em jogos que já têm DLSS Frame Generation.
+- **NVIDIA Profile Inspector** (Windows): [GitHub - Orbmu2k/nvidiaProfileInspector](https://github.com/Orbmu2k/nvidiaProfileInspector/releases). Sem ele, o perfil `.nip` é gerado em `config/profiles/` mas precisa ser importado manualmente.
 - **NVIDIA DLSS / DLSSD / DLSSG DLLs**: [TechPowerUp DLSS Downloads](https://www.techpowerup.com/download/nvidia-dlss-dll/)
 
 ---
