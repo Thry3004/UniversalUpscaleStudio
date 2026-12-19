@@ -39,6 +39,7 @@ from core.gpu_detector import (
     detect_gpu,
     detect_system_graphics_status,
 )
+from core.mod_import import import_release
 from core.override_engine import EngineResult, OverrideEngine, OverrideSelection
 from core.paths import AppPaths, ensure_directories, get_app_paths
 from core.presets_catalog import (
@@ -50,6 +51,7 @@ from core.presets_catalog import (
     get_recommended_profile,
 )
 from core.scanner import GameEntry, GameLibraryScanner, UserConfigManager
+from ui.background import BackgroundTask
 from ui.minecraft_panel import MinecraftPanel
 from ui.widgets import (
     GPUBadgeWidget,
@@ -109,6 +111,8 @@ class MainWindow(QMainWindow):
         self._scan_thread: QThread | None = None
         self._scan_worker: _LibraryScanWorker | None = None
         self._close_after_scan = False
+        self._task = BackgroundTask(self)
+        self._task.finished.connect(self._on_task_finished)
 
         self.setWindowTitle("Universal Upscale & FrameGen Studio")
         self.resize(1340, 820)
@@ -150,12 +154,20 @@ class MainWindow(QMainWindow):
         self.open_mods_btn = QPushButton("Abrir mods_repo")
         self.open_mods_btn.clicked.connect(self._on_open_mods_repo)
 
+        self.import_mod_btn = QPushButton("Importar mod...")
+        self.import_mod_btn.setToolTip(
+            "Instala na mods_repo uma release baixada: OptiScaler ou dlssg-to-fsr3 (.zip, .7z, .rar) "
+            "ou arquivos do Minecraft (.jar, shader .zip)."
+        )
+        self.import_mod_btn.clicked.connect(self._on_import_mod)
+
         top_layout.addWidget(self.gpu_badge)
         top_layout.addWidget(self.status_badge)
         top_layout.addStretch()
         top_layout.addWidget(self.add_folder_btn)
         top_layout.addWidget(self.add_exe_btn)
         top_layout.addWidget(self.rescan_btn)
+        top_layout.addWidget(self.import_mod_btn)
         top_layout.addWidget(self.open_mods_btn)
         root_layout.addWidget(top_bar)
 
@@ -174,6 +186,7 @@ class MainWindow(QMainWindow):
         )
         self.minecraft_panel.log_message.connect(self.log)
         self.minecraft_panel.scan_finished.connect(self._on_scan_thread_done)
+        self.minecraft_panel.busy_finished.connect(self._close_if_pending)
         self.tabs.addTab(self.minecraft_panel, "Minecraft")
 
         # Left Panel: Search + Games Table
@@ -276,6 +289,17 @@ class MainWindow(QMainWindow):
         action_row.addWidget(self.apply_btn)
         right_layout.addLayout(action_row)
 
+        # Mod diagnosis (reads OptiScaler / dlssg-to-fsr3 logs after the game ran)
+        diag_row = QHBoxLayout()
+        self.mod_status_label = QLabel()
+        self.mod_status_label.setWordWrap(True)
+        self.diagnose_btn = QPushButton("Ler logs do mod")
+        self.diagnose_btn.setToolTip("Lê de novo os logs do mod, por exemplo depois de jogar.")
+        self.diagnose_btn.clicked.connect(lambda: self._refresh_mod_status(log_details=True))
+        diag_row.addWidget(self.mod_status_label, 1)
+        diag_row.addWidget(self.diagnose_btn)
+        right_layout.addLayout(diag_row)
+
         splitter.addWidget(right_panel)
         splitter.setSizes([640, 680])
 
@@ -347,7 +371,10 @@ class MainWindow(QMainWindow):
             cmd = self.engine.preview_proton(sel, self.gpu) if eligible else ""
             try:
                 launcher = self.engine.launcher_path(game) if eligible else None
-                allow_apply = launcher is not None and launcher.is_file() and self._scan_thread is None
+                allow_apply = (
+                    launcher is not None and launcher.is_file()
+                    and self._scan_thread is None and not self._task.running
+                )
             except (OSError, ValueError):
                 allow_apply = False
             self.proton_box.set_command(cmd, allow_launcher_apply=allow_apply)
@@ -356,6 +383,9 @@ class MainWindow(QMainWindow):
         """Start background scans of the game library and Minecraft instances."""
         self.minecraft_panel.refresh()
         if self._scan_thread is not None:
+            return
+        if self._task.running:
+            self.log("Aguarde a operação em andamento terminar para escanear de novo.")
             return
         self.rescan_btn.setEnabled(False)
         self.add_folder_btn.setEnabled(False)
@@ -399,8 +429,12 @@ class MainWindow(QMainWindow):
         elif self.sender() is not self.minecraft_panel:
             self._update_game_actions()
 
+    def _close_if_pending(self) -> None:
+        if self._close_after_scan:
+            self.close()
+
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
-        if self._scan_thread is not None or self.minecraft_panel.is_scanning:
+        if self._scan_thread is not None or self._task.running or self.minecraft_panel.is_busy:
             self._close_after_scan = True
             self.hide()
             event.ignore()
@@ -477,11 +511,40 @@ class MainWindow(QMainWindow):
             self._set_combo_by_data(self.dlss_sr_combo, profile.get("dlss_sr", "default"))
             self._set_combo_by_data(self.frame_gen_combo, profile.get("frame_gen", "none"))
             self._set_combo_by_data(self.ray_recon_combo, profile.get("ray_recon", "default"))
+        self._refresh_mod_status()
         self._update_game_actions()
+
+    _MOD_STATUS_STYLES = {
+        "fg_active": "color: #56d364;",
+        "loaded": "color: #79c0ff;",
+        "blocked": "color: #ffa198;",
+        "stale": "color: #e3b341;",
+        "no_logs": "color: #8b949e;",
+    }
+
+    def _refresh_mod_status(self, log_details: bool = False) -> None:
+        game = self.selected_game
+        diagnosis = self.engine.diagnose(game) if game is not None else None
+        visible = diagnosis is not None
+        self.mod_status_label.setVisible(visible)
+        self.diagnose_btn.setVisible(visible)
+        if diagnosis is None:
+            return
+        when = f" (logs de {diagnosis.log_time:%d/%m %H:%M})" if diagnosis.log_time else ""
+        self.mod_status_label.setText(f"Diagnóstico do mod: {diagnosis.summary}{when}")
+        self.mod_status_label.setStyleSheet(self._MOD_STATUS_STYLES.get(diagnosis.status, ""))
+        self.mod_status_label.setToolTip("\n".join(diagnosis.details))
+        if log_details:
+            self.log(f"Diagnóstico do mod: {diagnosis.summary}")
+            for detail in diagnosis.details:
+                self.log(f"  {detail}")
 
     def _update_game_actions(self) -> None:
         game = self.selected_game
-        eligible = game is not None and not game.anti_cheat.detected and self._scan_thread is None
+        eligible = (
+            game is not None and not game.anti_cheat.detected
+            and self._scan_thread is None and not self._task.running
+        )
         self.apply_btn.setEnabled(eligible)
         self.restore_btn.setEnabled(eligible and self.backup_manager.has_backup(game.game_id))
         self._update_inspector(focus_category="dlss_sr")
@@ -511,33 +574,67 @@ class MainWindow(QMainWindow):
             subprocess.Popen(["xdg-open", str(target)])
         self.log(f"Pasta mods_repo aberta: {target}")
 
+    def _run_task(self, label: str, function, dry_run: bool) -> None:
+        if not self._task.start(function, label=label, dry_run=dry_run):
+            self.log("Já há uma operação em andamento.")
+            return
+        self.log(f"{label}...")
+        self._update_game_actions()
+
+    def _on_import_mod(self) -> None:
+        archive, _ = QFileDialog.getOpenFileName(
+            self, "Importar release de mod", str(Path.home() / "Downloads"),
+            "Releases de mod (*.zip *.7z *.rar *.jar);;Todos (*)",
+        )
+        if archive:
+            mods_repo = self.paths.mods_repo_dir
+            self._run_task(
+                f"Importando {Path(archive).name}", lambda: import_release(Path(archive), mods_repo), False
+            )
+
     def _on_apply_clicked(self) -> None:
-        if self.selected_game is None:
+        game = self.selected_game
+        if game is None:
             self.log("Selecione um jogo antes de aplicar a configuração.")
             return
         dry_run = self.dry_run_checkbox.isChecked()
-        res = self.engine.apply_override(
-            self.selected_game, self.current_selection(), self.gpu, dry_run=dry_run
+        selection, gpu = self.current_selection(), self.gpu
+        self._run_task(
+            f"Aplicando em {game.name}",
+            lambda: self.engine.apply_override(game, selection, gpu, dry_run=dry_run),
+            dry_run,
         )
-        self._show_engine_result(res)
 
     def _on_restore_clicked(self) -> None:
-        if self.selected_game is None:
+        game = self.selected_game
+        if game is None:
             return
         dry_run = self.dry_run_checkbox.isChecked()
-        res = self.engine.restore_game(self.selected_game, dry_run=dry_run)
-        self._show_engine_result(res)
-        if res.success and not dry_run:
-            self._on_game_selected()
+        self._run_task(
+            f"Restaurando {game.name}", lambda: self.engine.restore_game(game, dry_run=dry_run), dry_run
+        )
 
     def _on_apply_heroic_lutris(self) -> None:
-        if self.selected_game is None:
+        game = self.selected_game
+        if game is None:
             return
-        res = self.engine.apply_override(
-            self.selected_game, self.current_selection(), self.gpu,
-            dry_run=self.dry_run_checkbox.isChecked(), apply_launcher=True,
+        dry_run = self.dry_run_checkbox.isChecked()
+        selection, gpu = self.current_selection(), self.gpu
+        self._run_task(
+            f"Aplicando no launcher de {game.name}",
+            lambda: self.engine.apply_override(game, selection, gpu, dry_run=dry_run, apply_launcher=True),
+            dry_run,
         )
-        self._show_engine_result(res)
+
+    def _on_task_finished(self, result: EngineResult) -> None:
+        self._show_engine_result(result)
+        if self._task.label.startswith("Importando") and result.success:
+            self.minecraft_panel.recheck_selected()
+        if result.success and not result.dry_run and self._task.label.startswith("Restaurando"):
+            self._on_game_selected()
+        else:
+            self._update_game_actions()
+        self._close_if_pending()
 
     def _show_engine_result(self, result: EngineResult) -> None:
         for action in result.actions:

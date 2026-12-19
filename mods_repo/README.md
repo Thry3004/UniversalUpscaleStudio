@@ -2,7 +2,7 @@
 
 Por motivos de licenciamento e direitos autorais, este projeto **não redistribui** DLLs proprietárias da NVIDIA (`nvngx_dlss*.dll`) ou binários compilados de projetos de terceiros.
 
-Extraia as releases oficiais em subpastas desta pasta (ou do diretório gravável do usuário exibido pelo botão **Abrir mods_repo** na interface):
+Use **Importar mod...** no aplicativo (aceita `.zip`, `.7z`, `.rar` e `.jar`) ou extraia as releases oficiais em subpastas desta pasta (ou do diretório gravável do usuário exibido pelo botão **Abrir mods_repo** na interface):
 
 | Subpasta | Conteúdo esperado | Fonte oficial |
 | :--- | :--- | :--- |

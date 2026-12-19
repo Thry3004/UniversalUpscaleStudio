@@ -343,3 +343,94 @@ def test_gui_startup_reaches_the_event_loop(tmp_path: Path) -> None:
     proc = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parent.parent,
                           env=env, capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr[-2000:]
+
+
+# --- OptiScaler 0.9.x frame generation routing ------------------------------------------
+
+
+def _streamline_game(tmp_path: Path) -> GameEntry:
+    from core.scanner import UpscalerDLL
+
+    game_dir = tmp_path / "Witcher"
+    exe_dir = game_dir / "bin" / "x64_dx12"
+    exe_dir.mkdir(parents=True)
+    (exe_dir / "witcher3.exe").write_bytes(b"MZ")
+    (exe_dir / "sl.interposer.dll").write_bytes(b"SL")
+    (exe_dir / "nvngx_dlssg.dll").write_bytes(b"G")
+    (exe_dir / "amd_fidelityfx_framegeneration_dx12.dll").write_bytes(b"GAME-FSR")
+    return GameEntry(
+        "w3", "Witcher", "Steam", game_dir, executable=exe_dir / "witcher3.exe",
+        upscaler_dlls=[UpscalerDLL("nvngx_dlssg.dll", exe_dir / "nvngx_dlssg.dll", "310.9.1.0", "DLSS FG")],
+    )
+
+
+def _optiscaler_release(mods: Path, with_nukem: bool) -> None:
+    release = mods / "OptiScaler"
+    release.mkdir()
+    (release / "OptiScaler.dll").write_bytes(b"OPTI")
+    (release / "amd_fidelityfx_framegeneration_dx12.dll").write_bytes(b"OPTI-FSR")
+    (release / "OptiScaler.ini").write_text(
+        "[Upscalers]\nDx12Upscaler=auto\n[FrameGen]\nEnabled=auto\nFGInput=auto\nFGOutput=auto\n", encoding="utf-8"
+    )
+    if with_nukem:
+        (release / "dlssg_to_fsr3_amd_is_better.dll").write_bytes(b"NUKEM")
+
+
+def _ini(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def test_fsr31_uses_the_games_dlssg_input_on_streamline_games(tmp_path: Path) -> None:
+    engine, mods = _engine(tmp_path, drs=lambda: FakeDrs())
+    _optiscaler_release(mods, with_nukem=False)
+    game = _streamline_game(tmp_path)
+    exe_dir = game.executable.parent
+    assert engine.apply_override(game, OverrideSelection("K", "fsr31_optiscaler"), RTX_3060).success
+    ini = _ini(exe_dir / "OptiScaler.ini")
+    assert "FGInput=dlssg" in ini and "FGOutput=fsrfg" in ini and "Enabled=true" in ini
+    assert (exe_dir / "dxgi.dll").read_bytes() == b"OPTI"
+    assert engine.restore_game(game).success
+    assert (exe_dir / "amd_fidelityfx_framegeneration_dx12.dll").read_bytes() == b"GAME-FSR"
+    assert not (exe_dir / "dxgi.dll").exists() and not (exe_dir / "OptiScaler.ini").exists()
+
+
+def test_nukem_mode_falls_back_to_the_copy_bundled_with_optiscaler(tmp_path: Path) -> None:
+    engine, mods = _engine(tmp_path, drs=lambda: FakeDrs())
+    _optiscaler_release(mods, with_nukem=True)
+    game = _streamline_game(tmp_path)
+    res = engine.apply_override(game, OverrideSelection("K", "fsr3_nukem", "D"), RTX_3060)
+    assert res.success, res.error
+    assert any("incluída no OptiScaler" in w for w in res.warnings)
+    ini = _ini(game.executable.parent / "OptiScaler.ini")
+    assert "FGInput=nukems" in ini and "FGOutput=nukems" in ini
+    assert (game.executable.parent / "dlssg_to_fsr3_amd_is_better.dll").is_file()
+
+
+def test_amd_ini_uses_valid_upscaler_names() -> None:
+    radeon = build_gpu_info("AMD Radeon RX 7800 XT", "AMD", 16384, "x", "test")
+    from core.override_engine import optiscaler_ini_updates
+
+    updates = optiscaler_ini_updates(OverrideSelection("default", "fsr31_optiscaler"), radeon)
+    assert set(updates["Upscalers"].values()) == {"fsr31"}
+
+
+def test_mods_turn_off_nvidia_app_dll_overrides_and_restore_them(tmp_path: Path) -> None:
+    from core.override_engine import (
+        DRS_DLSS_FG_DLL_OVERRIDE,
+        DRS_DLSS_SR_DLL_OVERRIDE,
+        DRS_STREAMLINE_OVERRIDE,
+    )
+
+    driver = FakeDrs()
+    driver.current = {DRS_DLSS_SR_DLL_OVERRIDE: 1, DRS_STREAMLINE_OVERRIDE: 1, DRS_DLSS_SR_PRESET_LETTER: 11}
+    engine, mods = _engine(tmp_path, drs=lambda: driver)
+    _optiscaler_release(mods, with_nukem=True)
+    game = _streamline_game(tmp_path)
+    res = engine.apply_override(game, OverrideSelection("K", "fsr3_nukem", "D"), RTX_3060)
+    assert res.success, res.error
+    assert driver.current[DRS_DLSS_SR_DLL_OVERRIDE] == 0
+    assert driver.current[DRS_DLSS_FG_DLL_OVERRIDE] == 0
+    assert driver.current[DRS_STREAMLINE_OVERRIDE] == 0
+    assert any("NVIDIA App" in w for w in res.warnings)
+    assert engine.restore_game(game).success
+    assert driver.current == {DRS_DLSS_SR_DLL_OVERRIDE: 1, DRS_STREAMLINE_OVERRIDE: 1, DRS_DLSS_SR_PRESET_LETTER: 11}

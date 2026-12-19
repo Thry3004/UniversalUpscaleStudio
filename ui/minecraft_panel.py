@@ -49,6 +49,7 @@ from core.minecraft_scanner import (
 from core.override_engine import EngineResult
 from core.paths import AppPaths
 from core.scanner import UserConfigManager
+from ui.background import BackgroundTask
 
 _SUMMARY_COLORS = {
     "Instalado": ("#163a24", "#56d364"),
@@ -110,6 +111,7 @@ class MinecraftPanel(QWidget):
 
     log_message = Signal(str)
     scan_finished = Signal()
+    busy_finished = Signal()
 
     def __init__(
         self,
@@ -130,12 +132,18 @@ class MinecraftPanel(QWidget):
         self.selected: MinecraftInstance | None = None
         self._thread: QThread | None = None
         self._worker: _InstanceScanWorker | None = None
+        self._task = BackgroundTask(self)
+        self._task.finished.connect(self._on_task_finished)
         self._build_ui()
         self._show_details(None)
 
     @property
     def is_scanning(self) -> bool:
         return self._thread is not None
+
+    @property
+    def is_busy(self) -> bool:
+        return self._thread is not None or self._task.running
 
     # UI construction -------------------------------------------------------------------
 
@@ -277,7 +285,7 @@ class MinecraftPanel(QWidget):
     # Scanning --------------------------------------------------------------------------
 
     def refresh(self) -> None:
-        if self._thread is not None:
+        if self._thread is not None or self._task.running:
             return
         self.add_instance_btn.setEnabled(False)
         self.log_message.emit("Procurando instâncias do Minecraft...")
@@ -309,6 +317,7 @@ class MinecraftPanel(QWidget):
         self.add_instance_btn.setEnabled(True)
         self._update_actions()
         self.scan_finished.emit()
+        self.busy_finished.emit()
 
     def set_instances(self, instances: list[MinecraftInstance]) -> None:
         selected_id = self.selected.instance_id if self.selected else None
@@ -371,6 +380,10 @@ class MinecraftPanel(QWidget):
         self.reports[instance.instance_id] = self.engine.check(instance)
         self._fill_row(self.instances.index(instance), instance)
         self._show_details(instance)
+
+    def recheck_selected(self) -> None:
+        """Re-read the selected instance and the download folder (e.g. after an import)."""
+        self._refresh_selected()
 
     def _on_recheck(self) -> None:
         self._refresh_selected()
@@ -446,7 +459,7 @@ class MinecraftPanel(QWidget):
     def _update_actions(self) -> None:
         instance = self.selected
         report = self.reports.get(instance.instance_id) if instance else None
-        idle = self._thread is None
+        idle = self._thread is None and not self._task.running
         self.apply_btn.setEnabled(bool(idle and report and report.can_apply))
         has_backup = bool(instance and self.engine.backup.has_backup(instance.instance_id))
         self.restore_btn.setEnabled(idle and has_backup)
@@ -467,13 +480,25 @@ class MinecraftPanel(QWidget):
         if not result.dry_run:
             self._refresh_selected()
 
+    def _start(self, label: str, function, dry_run: bool) -> None:
+        if self._task.start(function, label=label, dry_run=dry_run):
+            self.log_message.emit(f"{label}...")
+            self._update_actions()
+
     def _on_apply(self) -> None:
-        if self.selected is not None:
-            self._after_change(self.engine.apply(self.selected, dry_run=self.dry_run_checkbox.isChecked()))
+        instance, dry_run = self.selected, self.dry_run_checkbox.isChecked()
+        if instance is not None:
+            self._start(f"Instalando em {instance.name}", lambda: self.engine.apply(instance, dry_run=dry_run), dry_run)
 
     def _on_restore(self) -> None:
-        if self.selected is not None:
-            self._after_change(self.engine.restore(self.selected, dry_run=self.dry_run_checkbox.isChecked()))
+        instance, dry_run = self.selected, self.dry_run_checkbox.isChecked()
+        if instance is not None:
+            self._start(f"Removendo de {instance.name}", lambda: self.engine.restore(instance, dry_run=dry_run), dry_run)
+
+    def _on_task_finished(self, result: EngineResult) -> None:
+        self._after_change(result)
+        self._update_actions()
+        self.busy_finished.emit()
 
     def _on_add_instance(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Selecionar pasta da instância do Minecraft")

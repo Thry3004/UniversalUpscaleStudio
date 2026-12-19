@@ -66,7 +66,10 @@ def test_main_window_live_inspector_anticheat_and_dry_run(tmp_path: Path) -> Non
     assert win.apply_btn.isEnabled() is True
     win.dry_run_checkbox.setChecked(True)
     win._on_apply_clicked()
+    assert win.apply_btn.isEnabled() is False  # busy while the engine runs off the GUI thread
+    win._task.wait_for_testing()
     assert "[DRY-RUN]" in win.log_console.toPlainText()
+    assert win.apply_btn.isEnabled() is True
     win.close()
 
 

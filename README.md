@@ -23,6 +23,8 @@ UniversalUpscaleStudio/
 │   ├── scanner.py                 # Scanner multi-lojas (Steam, Epic, GOG, Xbox, Heroic, Lutris) + pastas customizadas
 │   ├── backup.py                  # Snapshot transacional com SHA-256 + Restauração em 1 clique
 │   ├── override_engine.py         # Motor Windows (DRS/NVAPI + DLLs) e Linux (Proton/DXVK-NVAPI + Heroic/Lutris)
+│   ├── mod_diagnostics.py         # Lê os logs do OptiScaler / dlssg-to-fsr3 (FG ativo ou bloqueado)
+│   ├── mod_import.py              # Importa releases baixadas (.zip/.7z/.rar/.jar) para a mods_repo
 │   ├── minecraft_scanner.py       # Instâncias do Minecraft (CurseForge, Prism Launcher, pastas custom)
 │   ├── minecraft_catalog.py       # Combinações testadas, arquivos com SHA-256 e perfis por GPU
 │   └── minecraft_engine.py        # Verificação, simulação, instalação e remoção no Minecraft
@@ -30,6 +32,7 @@ UniversalUpscaleStudio/
 │   ├── theme.py                   # Tema Qt6 Dark Mode
 │   ├── widgets.py                 # GPU Badge, Live Inspector e Caixa de Comando Proton
 │   ├── minecraft_panel.py         # Aba Minecraft
+│   ├── background.py              # Executa aplicar/restaurar/importar fora da thread da interface
 │   └── main_window.py             # Interface principal com Modo Simulação (Dry-Run) e Console de Logs
 ├── packaging/
 │   ├── windows/                   # PyInstaller spec + script build_windows.py + Inno Setup (installer.iss)
@@ -52,7 +55,7 @@ UniversalUpscaleStudio/
 
 ## Como Popular a Pasta `mods_repo/`
 
-Por questões de licença, este repositório **não distribui** DLLs proprietárias ou binários de terceiros. Baixe os arquivos das fontes oficiais e coloque-os em `mods_repo/` (ou clique em **Abrir mods_repo** na barra superior do aplicativo):
+Por questões de licença, este repositório **não distribui** DLLs proprietárias ou binários de terceiros. Baixe as releases das fontes oficiais e use **Importar mod...** na barra superior: o aplicativo extrai o `.zip`, `.7z` ou `.rar`, reconhece o mod pelo conteúdo e o coloca na pasta certa, guardando a versão anterior com data. Arquivos `.jar` e shaders `.zip` do Minecraft vão para `mods_repo/minecraft/`. Para `.7z` e `.rar` o aplicativo usa o 7-Zip já instalado (inclusive o que vem com o NVIDIA App). Também dá para extrair à mão em `mods_repo/` (botão **Abrir mods_repo**):
 
 ```
 mods_repo/
@@ -60,8 +63,8 @@ mods_repo/
 └── dlssg-to-fsr3/            # release Universal, inteira ou com uma variante de DLL
 ```
 
-- O OptiScaler usa o INI da release como modelo. Os arquivos de execução vão para a pasta do executável, com `OptiScaler.dll` renomeado para `dxgi.dll` por padrão. A opção `optiscaler_proxy` no `config.json` permite escolher outro nome compatível. A disponibilidade de Frame Generation depende do jogo, da API e da versão do OptiScaler. [Releases do OptiScaler](https://github.com/optiscaler/OptiScaler/releases) · [Opções de Frame Generation](https://github.com/optiscaler/OptiScaler/wiki/Frame-Generation-Options)
-- O dlssg-to-fsr3 usa uma variante de DLL da edição Universal. O aplicativo reconhece as subpastas `dll_version`, `dll_winhttp` e `dll_dbghelp`, ou as duas DLLs da variante diretamente em `dlssg-to-fsr3/`. O jogo precisa oferecer DLSS Frame Generation. [Releases do dlssg-to-fsr3](https://github.com/Nukem9/dlssg-to-fsr3/releases)
+- O OptiScaler (testado com a 0.9.5) usa o INI da release como modelo. Os arquivos de execução vão para a pasta do executável, com `OptiScaler.dll` renomeado para `dxgi.dll` por padrão. A opção `optiscaler_proxy` no `config.json` permite escolher outro nome compatível. A disponibilidade de Frame Generation depende do jogo, da API e da versão do OptiScaler. [Releases do OptiScaler](https://github.com/optiscaler/OptiScaler/releases) · [Opções de Frame Generation](https://github.com/optiscaler/OptiScaler/wiki/Frame-Generation-Options)
+- O dlssg-to-fsr3 usa uma variante de DLL da edição Universal. Sem ela, o modo "FSR 3 (dlssg-to-fsr3)" usa a cópia que vem dentro do OptiScaler 0.9+ (FG `nukems`), então basta o OptiScaler do GitHub. O aplicativo reconhece as subpastas `dll_version`, `dll_winhttp` e `dll_dbghelp`, ou as duas DLLs da variante diretamente em `dlssg-to-fsr3/`. O jogo precisa oferecer DLSS Frame Generation. [Releases do dlssg-to-fsr3](https://github.com/Nukem9/dlssg-to-fsr3/releases)
 
 ### Aplicar e restaurar
 
@@ -70,6 +73,12 @@ No Windows, os perfis de driver são gravados via NVAPI. O backup armazena os va
 No Linux, **Copiar Comando de Inicialização** gera as opções do Steam. Aplique-as no Steam e remova-as manualmente ao restaurar. **Aplicar no Heroic/Lutris** configura o launcher e inclui seu arquivo no backup. Se o arquivo for editado posteriormente, a restauração preserva as edições e informa onde está o backup original. [DXVK-NVAPI](https://github.com/jp7677/dxvk-nvapi/wiki/Passing-driver-settings)
 
 **Sem override de Frame Generation** mantém a escolha nativa do jogo. Desative Frame Generation no menu do jogo para rodar sem interpolação.
+
+**Overrides do NVIDIA App.** Quando o NVIDIA App força presets de DLSS, ele grava no perfil do jogo os overrides de DLL e o "Enable Streamline override". Com eles, o Streamline usa os plugins baixados pelo driver em vez dos do jogo, e o OptiScaler / dlssg-to-fsr3 não conseguem ativar o Frame Generation. Ao aplicar um desses mods numa NVIDIA, o aplicativo desliga esses overrides só no perfil do jogo e os religa na restauração.
+
+**Diagnóstico do mod.** Depois de abrir o jogo, a aba de jogos mostra o que os logs do OptiScaler e do dlssg-to-fsr3 dizem: mod carregado, Frame Generation ativo ou bloqueado (por exemplo pelo override do NVIDIA App). O INI gerado liga o log do OptiScaler no nível Info, e a restauração apaga esses logs.
+
+**Testado de ponta a ponta:** The Witcher 3 (Steam, DX12) numa RTX 3060 com OptiScaler 0.9.5 e o dlssg-to-fsr3 incluído: 170 FPS exibidos com Frame Generation contra 104 sem, no mesmo ponto do jogo.
 
 ---
 
