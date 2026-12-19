@@ -81,3 +81,40 @@ def test_cli_diagnostics_flag() -> None:
     assert proc.returncode == 0
     data = json.loads(proc.stdout)
     assert "gpu" in data and "paths" in data and "system" in data
+
+
+def test_minecraft_tab_lists_instances_and_installs_in_dry_run(tmp_path: Path) -> None:
+    import zipfile
+
+    from core.minecraft_scanner import LAUNCHER_CURSEFORGE, scan_instances
+
+    _get_qapp()
+    env = {"LOCALAPPDATA": str(tmp_path / "local")}
+    paths = get_app_paths(platform_override="win32", env_override=env)
+    gpu = build_gpu_info("NVIDIA GeForce RTX 3060", "NVIDIA", 12288, "621.47", "test")
+    win = MainWindow(paths=paths, gpu_info=gpu, platform_override="win32", auto_scan=False)
+    panel = win.minecraft_panel
+
+    root = tmp_path / "Instances"
+    for name, forge in (("ATM9", "47.4.0"), ("Nightfall", "47.4.4")):
+        inst = root / name
+        (inst / "mods").mkdir(parents=True)
+        (inst / "minecraftinstance.json").write_text(json.dumps({
+            "name": name, "gameVersion": "1.20.1",
+            "baseModLoader": {"forgeVersion": forge, "type": 1},
+        }), encoding="utf-8")
+        with zipfile.ZipFile(inst / "mods" / "oculus.jar", "w") as archive:
+            archive.writestr("META-INF/mods.toml", '[[mods]]\nmodId="oculus"\nversion="1.8.0"\n')
+
+    panel.set_instances(scan_instances([(LAUNCHER_CURSEFORGE, root)]))
+    assert win.tabs.count() == 2
+    assert panel.table.rowCount() == 2
+    assert panel.table.item(0, 3).text() == "Falta baixar"
+    assert panel.table.item(1, 3).text() == "Bloqueado"
+    panel.table.selectRow(0)
+    assert "ATM9" in panel.name_label.text()
+    assert "Falta baixar" in panel.files_label.text()
+    assert panel.apply_btn.isEnabled() is False
+    assert panel.download_btn.isEnabled() is True
+    assert "DLSS" in panel.settings_label.text()
+    win.close()

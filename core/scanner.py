@@ -663,6 +663,20 @@ class UserConfigManager:
             return True
         return False
 
+    @property
+    def minecraft_instance_dirs(self) -> list[str]:
+        return list(self.data.get("minecraft_instance_dirs", []))
+
+    def add_minecraft_instance_dir(self, folder: Path) -> bool:
+        norm = str(folder.resolve())
+        folders = self.minecraft_instance_dirs
+        if norm in folders:
+            return False
+        folders.append(norm)
+        self.data["minecraft_instance_dirs"] = folders
+        self.save()
+        return True
+
     def get_applied_profile(self, game_id: str) -> dict[str, str] | None:
         profiles = self.data.get("applied_profiles", {})
         val = profiles.get(game_id)

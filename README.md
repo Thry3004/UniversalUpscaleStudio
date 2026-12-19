@@ -6,6 +6,8 @@ Aplicação desktop multiplataforma em Python + **PySide6 (Qt6 — Dark Mode)** 
 2. **Frame Generation** (`Sem FG`, `FSR 3 via dlssg-to-fsr3`, `FSR 3.1 Universal via OptiScaler`, `Nativo DLSS FG / MFG`)
 3. **Ray Tracing / Ray Reconstruction** (`Padrão`, `A/B/C`, `D`, `E`, `F`)
 
+Na aba **Minecraft**, o aplicativo encontra instâncias do Minecraft Java e instala ou remove o conjunto testado de upscaling (mod Super Resolution + shader Sundial Lite). Ver [Minecraft](#minecraft).
+
 ---
 
 ## Arquitetura do Projeto
@@ -20,10 +22,14 @@ UniversalUpscaleStudio/
 │   ├── security.py                # Escudo Anti-Cheat (EAC, BattlEye, Vanguard, FACEIT, RICOCHET, XIGNCODE3, ACE, NC Guard, GameGuard, VAC)
 │   ├── scanner.py                 # Scanner multi-lojas (Steam, Epic, GOG, Xbox, Heroic, Lutris) + pastas customizadas
 │   ├── backup.py                  # Snapshot transacional com SHA-256 + Restauração em 1 clique
-│   └── override_engine.py         # Motor Windows (DRS/NVAPI + DLLs) e Linux (Proton/DXVK-NVAPI + Heroic/Lutris)
+│   ├── override_engine.py         # Motor Windows (DRS/NVAPI + DLLs) e Linux (Proton/DXVK-NVAPI + Heroic/Lutris)
+│   ├── minecraft_scanner.py       # Instâncias do Minecraft (CurseForge, Prism Launcher, pastas custom)
+│   ├── minecraft_catalog.py       # Combinações testadas, arquivos com SHA-256 e perfis por GPU
+│   └── minecraft_engine.py        # Verificação, simulação, instalação e remoção no Minecraft
 ├── ui/
 │   ├── theme.py                   # Tema Qt6 Dark Mode
 │   ├── widgets.py                 # GPU Badge, Live Inspector e Caixa de Comando Proton
+│   ├── minecraft_panel.py         # Aba Minecraft
 │   └── main_window.py             # Interface principal com Modo Simulação (Dry-Run) e Console de Logs
 ├── packaging/
 │   ├── windows/                   # PyInstaller spec + script build_windows.py + Inno Setup (installer.iss)
@@ -64,6 +70,42 @@ No Windows, os perfis de driver são gravados via NVAPI. O backup armazena os va
 No Linux, **Copiar Comando de Inicialização** gera as opções do Steam. Aplique-as no Steam e remova-as manualmente ao restaurar. **Aplicar no Heroic/Lutris** configura o launcher e inclui seu arquivo no backup. Se o arquivo for editado posteriormente, a restauração preserva as edições e informa onde está o backup original. [DXVK-NVAPI](https://github.com/jp7677/dxvk-nvapi/wiki/Passing-driver-settings)
 
 **Sem override de Frame Generation** mantém a escolha nativa do jogo. Desative Frame Generation no menu do jogo para rodar sem interpolação.
+
+---
+
+## Minecraft
+
+No Minecraft Java, quem faz o upscaling é o mod [Super Resolution](https://modrinth.com/mod/superresolution) junto com um shader adaptado a ele. O aplicativo prepara a instância: encontra, confere a compatibilidade, instala e remove esses arquivos. O OptiScaler, o dlssg-to-fsr3 e os perfis de driver da aba de jogos não se aplicam ao Minecraft, que usa OpenGL.
+
+### O que a aba faz
+
+- Encontra instâncias do **CurseForge** e do **Prism Launcher** (Windows, Linux e Flatpak) e aceita outras pastas pelo botão **Adicionar instância**.
+- Mostra a versão do Minecraft, o loader, o Super Resolution instalado, o shader ativo no Oculus/Iris e se ele é adaptado ao Super Resolution.
+- Escolhe o perfil pela placa de vídeo: DLSS em NVIDIA RTX, FSR em AMD/Intel dedicadas e um perfil de teste com FSR em vídeo integrado.
+- Instala o conjunto com **Modo Simulação** e backup. **Remover o que foi instalado** apaga só os arquivos que o aplicativo colocou.
+
+### Conjunto testado
+
+| Item | Versão | SHA-256 |
+| :--- | :--- | :--- |
+| Minecraft + loader | 1.20.1 + Forge 47.4.0, com Oculus | — |
+| [Super Resolution](https://modrinth.com/mod/superresolution/version/hWRg19ci) | 0.9.3-alpha.2 (Forge 1.20.1) | `945fd373…dabaab` |
+| [Sundial Lite](https://modrinth.com/shader/sundial-lite/version/GCU8kDH0) | 1.3.0 | `e2d3640f…96dac7` |
+
+Outras combinações aparecem como **Versão não testada** e não podem ser instaladas.
+
+### Regras de segurança
+
+1. Recusa instalar ou remover com o Minecraft aberto. A detecção usa a linha de comando dos processos Java e, no Windows, os jars em uso.
+2. Recusa se houver outra versão do Super Resolution ou um mod incompatível: OptiFine, Resolution Control, RenderScale, GPU Booster ou GPU Tape.
+3. Aceita só a combinação exata do catálogo e exige o Oculus.
+4. No Linux, exige glibc 2.38 ou mais nova, como pedem as bibliotecas do Super Resolution.
+5. Confere o SHA-256 de cada arquivo antes e depois da cópia.
+6. Não altera o `config.toml` do Super Resolution: o mod muda esse arquivo durante o jogo. Os ajustes recomendados aparecem na tela.
+7. Não baixa nada. Os arquivos vêm das páginas oficiais, colocados pelo usuário em `mods_repo/minecraft/`.
+8. Na remoção, não apaga um arquivo instalado que tenha sido alterado depois.
+
+Frame Generation no Minecraft (Wisteria e o desbloqueio para RTX 30) ainda não é gerenciado pelo aplicativo. A aba só informa quando ele já está configurado na instância.
 
 ---
 

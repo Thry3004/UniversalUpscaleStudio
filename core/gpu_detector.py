@@ -95,6 +95,61 @@ def classify_gpu_tier(model: str, vendor: str = "") -> GPUTier:
     return GPUTier.AMD_INTEL_GENERIC
 
 
+def nvidia_architecture(model: str) -> str | None:
+    """Return the NVIDIA RTX architecture: `turing`, `ampere`, `ada`, `blackwell` or None.
+
+    The `NVIDIA_TURING_AMPERE` tier groups RTX 20 and RTX 30; some features (such as
+    the frame generation unlock used for Minecraft) only apply to one of them.
+    """
+    upper = (model or "").upper()
+    tier = classify_gpu_tier(model, "NVIDIA" if "NVIDIA" in upper or "GEFORCE" in upper else "")
+    if tier == GPUTier.NVIDIA_BLACKWELL:
+        return "blackwell"
+    if tier == GPUTier.NVIDIA_ADA:
+        return "ada"
+    if tier != GPUTier.NVIDIA_TURING_AMPERE:
+        return None
+    if re.search(r"\bRTX\s*A\d{3,4}\b", upper):
+        return "ampere"
+    if "QUADRO" in upper or "TITAN RTX" in upper:
+        return "turing"
+    match = _RTX_SERIES_RE.search(upper)
+    if match and 3000 <= int(match.group(1)) < 4000:
+        return "ampere"
+    return "turing"
+
+
+# Matched against the model name (WMI / NVML) and against lspci descriptions, which
+# carry the chip codename, e.g. "Cezanne [Radeon Vega Series / Radeon Vega Mobile Series]".
+_INTEGRATED_PATTERNS = (
+    re.compile(r"\b(?:UHD|HD) GRAPHICS\b"),
+    re.compile(r"\bIRIS\b"),
+    re.compile(r"^INTEL(?:\(R\))? GRAPHICS$"),
+    # Meteor/Lunar Lake iGPU ("Arc Graphics", "Arc 140V"); discrete cards are "Arc A770"
+    re.compile(r"\bARC(?:\(TM\))? (?:GRAPHICS|\d{3}V)\b"),
+    re.compile(r"\bRADEON(?:\(TM\))? GRAPHICS$"),  # Ryzen APUs
+    re.compile(r"\bRADEON(?:\(TM\))? (?:VEGA \d+ GRAPHICS|\d{3}M)\b"),
+    re.compile(r"\bVEGA MOBILE\b"),
+    re.compile(
+        r"\b(?:RAVEN|PICASSO|RENOIR|LUCIENNE|CEZANNE|BARCELO|REMBRANDT|MENDOCINO|"
+        r"PHOENIX|HAWK POINT|STRIX|VAN GOGH)\d*\b"
+    ),
+)
+
+
+def is_integrated_gpu(gpu: GPUInfo) -> bool:
+    """Heuristically tell whether the GPU is integrated graphics (APU / iGPU)."""
+    if gpu.supports_dlss_sr:
+        return False
+    raw = re.sub(r"\s+", " ", gpu.model.upper()).strip()
+    bare = re.sub(r"\s*\([^)]*\)$", "", re.sub(r"\s*\[[^\]]*\]", "", raw)).strip()
+    if any(pattern.search(text) for pattern in _INTEGRATED_PATTERNS for text in (raw, bare)):
+        return True
+    # Shared-memory adapters report little dedicated VRAM
+    vendor = gpu.vendor.upper()
+    return ("AMD" in vendor or "INTEL" in vendor) and 0 < gpu.vram_mb <= 1024
+
+
 def build_gpu_info(
     model: str,
     vendor: str,

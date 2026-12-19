@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -49,6 +50,7 @@ from core.presets_catalog import (
     get_recommended_profile,
 )
 from core.scanner import GameEntry, GameLibraryScanner, UserConfigManager
+from ui.minecraft_panel import MinecraftPanel
 from ui.widgets import (
     GPUBadgeWidget,
     LiveInspectorCard,
@@ -155,9 +157,22 @@ class MainWindow(QMainWindow):
         top_layout.addWidget(self.open_mods_btn)
         root_layout.addWidget(top_bar)
 
-        # Main Splitter
+        # Tabs: DirectX/Vulkan games and Minecraft instances
+        self.tabs = QTabWidget()
+        root_layout.addWidget(self.tabs, 1)
+        games_tab = QWidget()
+        games_layout = QVBoxLayout(games_tab)
+        games_layout.setContentsMargins(0, 8, 0, 0)
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        root_layout.addWidget(splitter, 1)
+        games_layout.addWidget(splitter)
+        self.tabs.addTab(games_tab, "Jogos (DirectX / Vulkan)")
+
+        self.minecraft_panel = MinecraftPanel(
+            self.paths, self.gpu, self.platform, self.config_manager, self.backup_manager
+        )
+        self.minecraft_panel.log_message.connect(self.log)
+        self.minecraft_panel.scan_finished.connect(self._on_scan_thread_done)
+        self.tabs.addTab(self.minecraft_panel, "Minecraft")
 
         # Left Panel: Search + Games Table
         left_panel = QFrame()
@@ -259,18 +274,18 @@ class MainWindow(QMainWindow):
         action_row.addWidget(self.apply_btn)
         right_layout.addLayout(action_row)
 
-        # Log Console
-        log_title = QLabel("Console de Logs")
-        log_title.setObjectName("MutedLabel")
-        right_layout.addWidget(log_title)
-        self.log_console = QPlainTextEdit()
-        self.log_console.setReadOnly(True)
-        self.log_console.setMaximumHeight(140)
-        self.log_console.setStyleSheet("font-family: 'JetBrains Mono', 'Consolas', monospace; font-size: 12px;")
-        right_layout.addWidget(self.log_console)
-
         splitter.addWidget(right_panel)
         splitter.setSizes([640, 680])
+
+        # Log Console (shared by both tabs)
+        log_title = QLabel("Console de Logs")
+        log_title.setObjectName("MutedLabel")
+        root_layout.addWidget(log_title)
+        self.log_console = QPlainTextEdit()
+        self.log_console.setReadOnly(True)
+        self.log_console.setMaximumHeight(130)
+        self.log_console.setStyleSheet("font-family: 'JetBrains Mono', 'Consolas', monospace; font-size: 12px;")
+        root_layout.addWidget(self.log_console)
 
     def _populate_dropdowns(self) -> None:
         self.dlss_sr_combo.blockSignals(True)
@@ -336,7 +351,8 @@ class MainWindow(QMainWindow):
             self.proton_box.set_command(cmd, allow_launcher_apply=allow_apply)
 
     def refresh_library(self) -> None:
-        """Start a background library scan; the table is refreshed when it finishes."""
+        """Start background scans of the game library and Minecraft instances."""
+        self.minecraft_panel.refresh()
         if self._scan_thread is not None:
             return
         self.rescan_btn.setEnabled(False)
@@ -368,20 +384,21 @@ class MainWindow(QMainWindow):
         self.log(f"ERRO na varredura: {message}")
 
     def _on_scan_thread_done(self) -> None:
-        if self._scan_thread is not None:
-            self._scan_thread.deleteLater()
-        self._scan_thread = None
-        self._scan_worker = None
-        self.rescan_btn.setEnabled(True)
-        self.add_folder_btn.setEnabled(True)
-        self.add_exe_btn.setEnabled(True)
+        if self.sender() is not self.minecraft_panel:
+            if self._scan_thread is not None:
+                self._scan_thread.deleteLater()
+            self._scan_thread = None
+            self._scan_worker = None
+            self.rescan_btn.setEnabled(True)
+            self.add_folder_btn.setEnabled(True)
+            self.add_exe_btn.setEnabled(True)
         if self._close_after_scan:
             self.close()
-        else:
+        elif self.sender() is not self.minecraft_panel:
             self._update_game_actions()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
-        if self._scan_thread is not None:
+        if self._scan_thread is not None or self.minecraft_panel.is_scanning:
             self._close_after_scan = True
             self.hide()
             event.ignore()
