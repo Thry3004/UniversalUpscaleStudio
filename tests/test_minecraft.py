@@ -328,8 +328,10 @@ def test_restore_keeps_files_changed_after_install(tmp_path: Path, small_catalog
     sr, _ = small_catalog["sr"]
     (inst_dir / "mods" / sr.file_name).write_bytes(b"user patched it")
     res = engine.restore(instance)
-    assert not res.success and sr.file_name in res.error
+    assert res.success, res.error
+    assert any(sr.file_name in w for w in res.warnings)
     assert (inst_dir / "mods" / sr.file_name).read_bytes() == b"user patched it"
+    assert not (inst_dir / "shaderpacks" / SUNDIAL_LITE_130.file_name).exists()
 
 
 def test_failed_copy_rolls_back(tmp_path: Path, small_catalog, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -366,3 +368,96 @@ def test_mentions_path_boundaries() -> None:
     linux = PurePosixPath("/home/u/.local/share/PrismLauncher/instances/Pack")
     assert _mentions_path("java\0-cp\0x\0cwd=/home/u/.local/share/PrismLauncher/instances/Pack/minecraft/", linux, False)
     assert not _mentions_path("java\0cwd=/home/u/.local/share/PrismLauncher/instances/Pack2/minecraft/", linux, False)
+
+
+def test_failed_reinstall_keeps_files_from_earlier_installs(tmp_path: Path, small_catalog, monkeypatch) -> None:
+    engine, _ = _engine(tmp_path)
+    _put_in_repo(engine, small_catalog)
+    inst_dir = _curseforge_instance(tmp_path / "Instances", "Pack")
+    root = tmp_path / "Instances"
+    assert engine.apply(scan_instances([(LAUNCHER_CURSEFORGE, root)])[0]).success
+    sr, _ = small_catalog["sr"]
+    patched = inst_dir / "mods" / sr.file_name
+    with zipfile.ZipFile(patched, "a") as archive:  # the user patches the jar (same version)
+        archive.writestr("patch.class", b"x")
+    (inst_dir / "shaderpacks" / SUNDIAL_LITE_130.file_name).unlink()
+    patched_bytes = patched.read_bytes()
+
+    def disk_full(*_args):
+        raise OSError("disco cheio")
+
+    monkeypatch.setattr(minecraft_engine, "atomic_write", disk_full)
+    instance = scan_instances([(LAUNCHER_CURSEFORGE, root)])[0]
+    res = engine.apply(instance)
+    assert not res.success and "estado anterior" in res.error
+    assert patched.read_bytes() == patched_bytes
+    manifest = engine.backup.get_manifest(instance.instance_id)
+    assert manifest is not None and f"mods/{sr.file_name}" in manifest.added_files
+
+
+def test_corrupt_jar_does_not_stop_the_scan(tmp_path: Path) -> None:
+    inst = _curseforge_instance(tmp_path / "Instances", "Pack")
+    good = _jar(tmp_path / "tmp.jar", "embeddium", "0.3.31").read_bytes()
+    (inst / "mods" / "broken.jar").write_bytes(good[:40] + b"\xff" * 30 + good[70:])
+    found = scan_instances([(LAUNCHER_CURSEFORGE, tmp_path / "Instances")])
+    assert len(found) == 1 and found[0].find_mod("oculus") is not None
+
+
+def test_toml_inline_tables_and_multiline_strings(tmp_path: Path) -> None:
+    jar = tmp_path / "x.jar"
+    toml = (
+        "\ufeffmodLoader='javafml'\n"
+        "mods = [ { modId = 'renderscale', version = '2.0', description = '''line\n[Features]\n''' } ]\n"
+    )
+    with zipfile.ZipFile(jar, "w") as archive:
+        archive.writestr("META-INF/mods.toml", toml)
+    info = read_mod_info(jar)
+    assert info is not None and (info.mod_id, info.version) == ("renderscale", "2.0")
+
+
+def test_duplicate_and_disabled_super_resolution_are_conflicts(tmp_path: Path, small_catalog) -> None:
+    engine, _ = _engine(tmp_path)
+    _put_in_repo(engine, small_catalog)
+    root = tmp_path / "Instances"
+    version = SUPER_RESOLUTION_FORGE_1201.version
+    dup = _curseforge_instance(root, "Dup")
+    _jar(dup / "mods" / "sr-a.jar", "super_resolution", version)
+    _jar(dup / "mods" / "sr-b.jar", "super_resolution", version)
+    disabled = _curseforge_instance(root, "Disabled")
+    _jar(disabled / "mods" / "sr.jar.disabled", "super_resolution", version)
+    reports = {i.name: engine.check(i) for i in scan_instances([(LAUNCHER_CURSEFORGE, root)])}
+    assert any("2 cópias" in b for b in reports["Dup"].blockers)
+    assert any("desativado no launcher" in b for b in reports["Disabled"].blockers)
+
+
+def test_installed_with_new_problem_is_flagged(tmp_path: Path, small_catalog) -> None:
+    engine, _ = _engine(tmp_path)
+    _put_in_repo(engine, small_catalog)
+    inst = _curseforge_instance(tmp_path / "Instances", "Pack")
+    assert engine.apply(scan_instances([(LAUNCHER_CURSEFORGE, tmp_path / "Instances")])[0]).success
+    _jar(inst / "mods" / "renderscale.jar", "renderscale", "1.0")
+    report = engine.check(scan_instances([(LAUNCHER_CURSEFORGE, tmp_path / "Instances")])[0])
+    assert report.summary == "Instalado, com problemas"
+
+
+def test_flatpak_instance_glibc_is_a_warning(tmp_path: Path, small_catalog) -> None:
+    engine, _ = _engine(tmp_path, platform="linux", glibc=(2, 35))
+    _put_in_repo(engine, small_catalog)
+    root = tmp_path / ".var" / "app" / "org.prismlauncher.PrismLauncher" / "data" / "Instances"
+    _curseforge_instance(root, "Pack")
+    report = engine.check(scan_instances([(LAUNCHER_CURSEFORGE, root)])[0])
+    assert not any("glibc" in b for b in report.blockers)
+    assert any("Flatpak" in w for w in report.warnings)
+
+
+def test_restore_also_removes_a_jar_the_launcher_disabled(tmp_path: Path, small_catalog) -> None:
+    engine, _ = _engine(tmp_path)
+    _put_in_repo(engine, small_catalog)
+    inst = _curseforge_instance(tmp_path / "Instances", "Pack")
+    instance = scan_instances([(LAUNCHER_CURSEFORGE, tmp_path / "Instances")])[0]
+    assert engine.apply(instance).success
+    sr, _ = small_catalog["sr"]
+    jar = inst / "mods" / sr.file_name
+    jar.rename(jar.with_name(jar.name + ".disabled"))
+    assert engine.restore(instance).success
+    assert not list((inst / "mods").glob("super_resolution*"))

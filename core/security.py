@@ -3,8 +3,22 @@
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
+
+_REPARSE_REDIRECT_TAGS = (0xA0000003, 0xA000000C)  # IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK
+
+
+def is_redirect(path: Path) -> bool:
+    """True for symlinks and Windows junctions, which can point outside the game folder."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return getattr(info, "st_reparse_tag", 0) in _REPARSE_REDIRECT_TAGS
 
 # Each system lists exact file/folder names and, for tokens distinctive enough not to
 # appear in game assets, name prefixes. Plain substrings are never used: words such as
@@ -19,7 +33,9 @@ ANTI_CHEAT_SIGNATURES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("battleye", "beservice", "beclient"),
     ),
     "Vanguard": (
-        ("vanguard", "riot vanguard", "vgk.sys", "vgc.exe", "vgtray.exe"),
+        # Vanguard installs system-wide; the Riot game executables mark protected titles
+        ("vanguard", "riot vanguard", "vgk.sys", "vgc.exe", "vgtray.exe", "valorant.exe",
+         "valorant-win64-shipping.exe"),
         (),
     ),
     "FACEIT": (
@@ -45,6 +61,18 @@ ANTI_CHEAT_SIGNATURES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "nProtect GameGuard": (
         ("gameguard", "gamemon.des", "gamemon64.des", "npggnt.des"),
         (),
+    ),
+    "EA AntiCheat": (
+        (),
+        ("eaanticheat",),
+    ),
+    "PunkBuster": (
+        ("pbsvc.exe", "pnkbstra.exe", "pnkbstrb.exe"),
+        (),
+    ),
+    "HoYoverse (mhyprot / HoYoKProtect)": (
+        (),
+        ("mhyprot", "hoyokprotect"),
     ),
 }
 
@@ -122,8 +150,7 @@ def scan_anti_cheat(game_dir: Path, max_depth: int | None = None) -> AntiCheatRe
         dirs[:] = [
             name for name in dirs
             if (max_depth is None or depth < max_depth)
-            and not (root_path / name).is_symlink()
-            and not getattr(root_path / name, "is_junction", lambda: False)()
+            and not is_redirect(root_path / name)
         ]
     if errors:
         found_systems.append("varredura incompleta por erro de acesso")

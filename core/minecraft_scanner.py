@@ -7,6 +7,7 @@ the shader packs, without changing anything on disk.
 from __future__ import annotations
 
 import configparser
+import hashlib
 import json
 import os
 import re
@@ -17,7 +18,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from core.scanner import make_game_id
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10: fall back to the line parser below
+    tomllib = None  # type: ignore[assignment]
 
 LAUNCHER_CURSEFORGE = "CurseForge"
 LAUNCHER_PRISM = "Prism Launcher"
@@ -79,16 +83,21 @@ class MinecraftInstance:
     loader_version: str | None = None
     java_args: str = ""
     mods: list[ModInfo] = field(default_factory=list)
+    disabled_mods: list[ModInfo] = field(default_factory=list)
     shaderpacks: list[ShaderPackInfo] = field(default_factory=list)
     active_shader: str | None = None
     shaders_enabled: bool | None = None
     applied_profile: dict[str, str] | None = None
 
-    def find_mod(self, *mod_ids: str) -> ModInfo | None:
+    def find_mods(self, *mod_ids: str, disabled: bool = False) -> list[ModInfo]:
+        """Every enabled (or, with `disabled=True`, launcher-disabled) jar declaring one of the ids."""
         wanted = {mod_id.casefold() for mod_id in mod_ids}
-        return next(
-            (mod for mod in self.mods if any(i.casefold() in wanted for i in mod.ids)), None
-        )
+        pool = self.disabled_mods if disabled else self.mods
+        return [mod for mod in pool if any(i.casefold() in wanted for i in mod.ids)]
+
+    def find_mod(self, *mod_ids: str) -> ModInfo | None:
+        found = self.find_mods(*mod_ids)
+        return found[0] if found else None
 
     def find_shaderpack(self, name: str) -> ShaderPackInfo | None:
         return next((p for p in self.shaderpacks if p.name.casefold() == name.casefold()), None)
@@ -106,8 +115,27 @@ class MinecraftInstance:
         return bool(re.search(r"-agentpath:[^\s\"]*fgunlock[^\s\"]*\.dll", self.java_args, re.IGNORECASE))
 
 
+def _forge_mods(text: str) -> list[dict[str, str]]:
+    """Return the `[[mods]]` tables of a Forge/NeoForge `mods.toml` as flat string dicts."""
+    text = text.lstrip("\ufeff")
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+        except (tomllib.TOMLDecodeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            mods = data.get("mods", [])
+            mods = [mods] if isinstance(mods, dict) else mods
+            if isinstance(mods, list):
+                return [
+                    {k: str(v) for k, v in m.items() if isinstance(v, str | int | float)}
+                    for m in mods if isinstance(m, dict)
+                ]
+    return _toml_mods(text)
+
+
 def _toml_mods(text: str) -> list[dict[str, str]]:
-    """Return the `[[mods]]` tables of a Forge `mods.toml` (only flat string keys)."""
+    """Line-based fallback for `[[mods]]` tables (only flat string keys)."""
     mods: list[dict[str, str]] = []
     current: dict[str, str] | None = None
     for line in text.splitlines():
@@ -142,7 +170,7 @@ def read_mod_info(jar: Path) -> ModInfo | None:
             for toml_name in ("META-INF/neoforge.mods.toml", "META-INF/mods.toml"):
                 if toml_name not in names:
                     continue
-                mods = [m for m in _toml_mods(archive.read(toml_name).decode("utf-8", "replace")) if m.get("modId")]
+                mods = [m for m in _forge_mods(archive.read(toml_name).decode("utf-8", "replace")) if m.get("modId")]
                 if not mods:
                     continue
                 first = mods[0]
@@ -160,7 +188,7 @@ def read_mod_info(jar: Path) -> ModInfo | None:
             for json_name in ("fabric.mod.json", "quilt.mod.json"):
                 if json_name not in names:
                     continue
-                data = json.loads(archive.read(json_name).decode("utf-8", "replace"), strict=False)
+                data = json.loads(archive.read(json_name).decode("utf-8-sig", "replace"), strict=False)
                 if json_name == "quilt.mod.json":
                     data = data.get("quilt_loader", {}) | data.get("quilt_loader", {}).get("metadata", {})
                 mod_id = str(data.get("id") or "")
@@ -174,7 +202,7 @@ def read_mod_info(jar: Path) -> ModInfo | None:
                     )
             if "optifine/Installer.class" in names or "net/optifine/Config.class" in names:
                 return ModInfo("optifine", "", "OptiFine", jar.name, jar)
-    except (OSError, zipfile.BadZipFile, ValueError, UnicodeError, AttributeError):
+    except Exception:  # noqa: BLE001 - one damaged jar (zlib.error, EOFError...) must not stop the scan
         pass
     if "optifine" in jar.name.casefold():
         return ModInfo("optifine", "", "OptiFine", jar.name, jar)
@@ -185,14 +213,16 @@ _MOD_CACHE: dict[tuple[str, int, int], ModInfo] = {}
 _MOD_CACHE_LOCK = threading.Lock()
 
 
-def scan_mods(mods_dir: Path) -> list[ModInfo]:
-    """Read every enabled `.jar` in a `mods` folder (disabled `.jar.disabled` files are skipped).
+def scan_mods(mods_dir: Path, disabled: bool = False) -> list[ModInfo]:
+    """Read every enabled `.jar` in a `mods` folder, or with `disabled=True` the jars a
+    launcher disabled by renaming them to `.jar.disabled`.
 
     Results are cached in memory by path, size and modification time, so rescans only
     open jars that changed.
     """
+    suffix = ".jar.disabled" if disabled else ".jar"
     try:
-        jars = sorted(p for p in mods_dir.iterdir() if p.is_file() and p.suffix.casefold() == ".jar")
+        jars = sorted(p for p in mods_dir.iterdir() if p.is_file() and p.name.casefold().endswith(suffix))
     except OSError:
         return []
     found = []
@@ -270,9 +300,20 @@ def read_active_shader(game_dir: Path) -> tuple[str | None, bool | None]:
 def refresh_contents(instance: MinecraftInstance) -> MinecraftInstance:
     """Re-read the mods, shader packs and active shader of an instance."""
     instance.mods = scan_mods(instance.game_dir / "mods")
+    instance.disabled_mods = scan_mods(instance.game_dir / "mods", disabled=True)
     instance.shaderpacks = scan_shaderpacks(instance.game_dir / "shaderpacks")
     instance.active_shader, instance.shaders_enabled = read_active_shader(instance.game_dir)
     return instance
+
+
+def make_instance_id(launcher: str, game_dir: Path) -> str:
+    """Deterministic id; case-insensitive only where the file system is (Windows)."""
+    norm = str(game_dir)
+    if os.name == "nt":
+        norm = norm.lower()
+    digest = hashlib.sha1(f"Minecraft:{launcher}:{norm}".encode()).hexdigest()[:12]
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", game_dir.name).strip("_").lower()[:24] or "minecraft"
+    return f"mc_{slug}_{digest}"
 
 
 def _new_instance(
@@ -280,7 +321,7 @@ def _new_instance(
 ) -> MinecraftInstance:
     game_dir = game_dir.resolve()
     return MinecraftInstance(
-        instance_id=make_game_id(f"Minecraft:{launcher}", game_dir),
+        instance_id=make_instance_id(launcher, game_dir),
         name=name,
         launcher=launcher,
         instance_dir=instance_dir.resolve(),
@@ -408,19 +449,28 @@ def scan_instances(
 ) -> list[MinecraftInstance]:
     """Find instances under the launcher roots and the custom folders, with their contents."""
     found: dict[Path, MinecraftInstance] = {}
+
+    def add(reader, folder: Path) -> None:
+        try:
+            instance = reader(folder)
+        except Exception:  # noqa: BLE001 - one unreadable instance must not hide the others
+            return
+        if instance is not None:
+            found.setdefault(instance.game_dir, instance)
+
     for launcher, root in roots:
         reader = read_curseforge_instance if launcher == LAUNCHER_CURSEFORGE else read_prism_instance
         for child in _iter_children(root):
-            instance = reader(child)
-            if instance is not None:
-                found.setdefault(instance.game_dir, instance)
+            add(reader, child)
     for folder in custom_folders:
-        instance = read_custom_instance(Path(folder))
-        if instance is not None:
-            found.setdefault(instance.game_dir, instance)
-    return sorted(
-        (refresh_contents(instance) for instance in found.values()), key=lambda i: i.name.casefold()
-    )
+        add(read_custom_instance, Path(folder))
+    instances = []
+    for instance in found.values():
+        try:
+            instances.append(refresh_contents(instance))
+        except Exception:  # noqa: BLE001
+            instances.append(instance)
+    return sorted(instances, key=lambda i: i.name.casefold())
 
 
 def glibc_version() -> tuple[int, int] | None:

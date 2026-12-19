@@ -10,6 +10,9 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+# Detection runs from a windowed (console-less) build; don't flash console windows
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 class GPUTier(str, Enum):
     """Hardware capability profile used for dynamic preset recommendations."""
@@ -77,7 +80,7 @@ def classify_gpu_tier(model: str, vendor: str = "") -> GPUTier:
         return GPUTier.NVIDIA_BLACKWELL
     if "ADA GENERATION" in upper_model or re.search(r"\bRTX\s*\d{4}\s*ADA\b", upper_model):
         return GPUTier.NVIDIA_ADA
-    if "QUADRO" in upper_model and "RTX" in upper_model:
+    if ("QUADRO" in upper_model and "RTX" in upper_model) or "TITAN RTX" in upper_model:
         return GPUTier.NVIDIA_TURING_AMPERE
     if re.search(r"\bRTX\s*A\d{3,4}\b", upper_model):
         return GPUTier.NVIDIA_TURING_AMPERE
@@ -114,7 +117,8 @@ def nvidia_architecture(model: str) -> str | None:
     if "QUADRO" in upper or "TITAN RTX" in upper:
         return "turing"
     match = _RTX_SERIES_RE.search(upper)
-    if match and 3000 <= int(match.group(1)) < 4000:
+    # RTX 2050 is an Ampere chip (GA107) despite its name
+    if match and (3000 <= int(match.group(1)) < 4000 or int(match.group(1)) == 2050):
         return "ampere"
     return "turing"
 
@@ -128,7 +132,7 @@ _INTEGRATED_PATTERNS = (
     # Meteor/Lunar Lake iGPU ("Arc Graphics", "Arc 140V"); discrete cards are "Arc A770"
     re.compile(r"\bARC(?:\(TM\))? (?:GRAPHICS|\d{3}V)\b"),
     re.compile(r"\bRADEON(?:\(TM\))? GRAPHICS$"),  # Ryzen APUs
-    re.compile(r"\bRADEON(?:\(TM\))? (?:VEGA \d+ GRAPHICS|\d{3}M)\b"),
+    re.compile(r"\bRADEON(?:\(TM\))? (?:RX )?(?:VEGA \d+ GRAPHICS|\d{3}M)\b"),
     re.compile(r"\bVEGA MOBILE\b"),
     re.compile(
         r"\b(?:RAVEN|PICASSO|RENOIR|LUCIENNE|CEZANNE|BARCELO|REMBRANDT|MENDOCINO|"
@@ -147,7 +151,8 @@ def is_integrated_gpu(gpu: GPUInfo) -> bool:
         return True
     # Shared-memory adapters report little dedicated VRAM
     vendor = gpu.vendor.upper()
-    return ("AMD" in vendor or "INTEL" in vendor) and 0 < gpu.vram_mb <= 1024
+    shared_vendor = any(name in vendor for name in ("AMD", "ADVANCED MICRO DEVICES", "INTEL"))
+    return shared_vendor and 0 < gpu.vram_mb <= 1024
 
 
 def build_gpu_info(
@@ -228,9 +233,9 @@ def _lspci_gpus(output: str) -> list[tuple[str, GPUInfo]]:
 
 
 def _linux_gpu_priority(gpu: GPUInfo) -> tuple:
-    model = gpu.model.upper()
-    discrete = gpu.supports_dlss_sr or "ARC" in model or "RADEON RX" in model
-    return (discrete, *_gpu_priority(gpu), gpu.vendor != "Unknown")
+    # The proprietary NVIDIA driver exposes no VRAM in sysfs while APUs do, so VRAM
+    # alone would pick the iGPU on hybrid laptops.
+    return (not is_integrated_gpu(gpu), *_gpu_priority(gpu), gpu.vendor != "Unknown")
 
 
 def parse_lspci_output(output: str) -> GPUInfo | None:
@@ -285,6 +290,7 @@ def _probe_nvidia_smi() -> GPUInfo | None:
             text=True,
             timeout=5,
             check=False,
+            creationflags=_NO_WINDOW,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return parse_nvidia_smi_output(proc.stdout)
@@ -329,6 +335,7 @@ def _probe_windows_wmi() -> GPUInfo | None:
             text=True,
             timeout=8,
             check=False,
+            creationflags=_NO_WINDOW,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             data = json.loads(proc.stdout)
@@ -403,6 +410,8 @@ def _select_best_windows_controller(items: list[dict]) -> GPUInfo | None:
             score += 20
         if "MICROSOFT BASIC" in name.upper():
             score -= 50
+        if is_integrated_gpu(info):
+            score -= 25
         score += min(10, vram_mb // 1024)
         scored.append((score, info))
 
@@ -415,7 +424,10 @@ def _select_best_windows_controller(items: list[dict]) -> GPUInfo | None:
 def _probe_linux_sysfs_and_lspci(drm_root: Path = Path("/sys/class/drm")) -> GPUInfo | None:
     pci_gpus = {}
     try:
-        proc = subprocess.run(["lspci", "-Dnnk"], capture_output=True, text=True, timeout=5, check=False)
+        proc = subprocess.run(
+            ["lspci", "-Dnnk"], capture_output=True, text=True, timeout=5, check=False,
+            creationflags=_NO_WINDOW,
+        )
         if proc.returncode == 0:
             pci_gpus = dict(_lspci_gpus(proc.stdout))
     except (OSError, subprocess.TimeoutExpired):
@@ -469,14 +481,12 @@ def detect_gpu(platform_override: str | None = None) -> GPUInfo:
         if generic_nvidia is None:
             generic_nvidia = result
 
-    if plat.startswith("win"):
-        wmi_result = _probe_windows_wmi()
-        if wmi_result is not None:
-            return wmi_result
-    else:
-        linux_result = _probe_linux_sysfs_and_lspci()
-        if linux_result is not None:
-            return linux_result
+    platform_result = _probe_windows_wmi() if plat.startswith("win") else _probe_linux_sysfs_and_lspci()
+    if platform_result is not None:
+        # On hybrid laptops a dedicated NVIDIA card without DLSS (e.g. GTX 1650) still beats the iGPU
+        if generic_nvidia is not None and is_integrated_gpu(platform_result):
+            return generic_nvidia
+        return platform_result
 
     if generic_nvidia is not None:
         return generic_nvidia

@@ -116,6 +116,8 @@ class MainWindow(QMainWindow):
         self._populate_dropdowns()
         self._update_inspector(focus_category="dlss_sr")
 
+        if self.config_manager.load_warning:
+            self.log(f"AVISO: {self.config_manager.load_warning}")
         if auto_scan:
             self.refresh_library()
 

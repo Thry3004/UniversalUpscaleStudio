@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 
-from core.backup import BackupManager, atomic_write, compute_sha256, local_file
+from core.backup import BackupManager, atomic_write, compute_sha256, local_file, remove_file
 from core.gpu_detector import GPUInfo
 from core.minecraft_catalog import (
     INCOMPATIBLE_MODS,
@@ -97,7 +97,7 @@ class MinecraftCheck:
         if self.combo is None:
             return "Versão não testada"
         if self.installed:
-            return "Instalado"
+            return "Instalado, com problemas" if self.blockers else "Instalado"
         missing = {f.detail for f in self.files if f.state == STATE_MISSING}
         if missing and set(self.blockers) <= missing:
             return "Falta baixar"
@@ -284,8 +284,15 @@ class MinecraftEngine:
     def _file_status(self, instance: MinecraftInstance, item: CatalogFile) -> FileStatus:
         dest = instance.game_dir / item.dest_rel
         if item.kind == "mod" and item.mod_id:
-            installed = instance.find_mod(item.mod_id)
-            if installed is not None:
+            copies = instance.find_mods(item.mod_id)
+            if len(copies) > 1:
+                names = ", ".join(mod.file_name for mod in copies)
+                return FileStatus(
+                    item, STATE_CONFLICT,
+                    detail=f"Há {len(copies)} cópias de {copies[0].display_name} em mods/ ({names}). Deixe só uma.",
+                )
+            if copies:
+                installed = copies[0]
                 if installed.version != item.version:
                     return FileStatus(
                         item, STATE_CONFLICT, detail=(
@@ -301,8 +308,20 @@ class MinecraftEngine:
                     f"{installed.file_name} tem a versão testada, mas o conteúdo difere do oficial "
                     "(versão modificada localmente). Será mantido como está.",
                 )
+            disabled = instance.find_mods(item.mod_id, disabled=True)
+            if disabled:
+                return FileStatus(
+                    item, STATE_CONFLICT, detail=(
+                        f"{disabled[0].display_name} está desativado no launcher ({disabled[0].file_name}). "
+                        "Reative-o pelo launcher ou apague o arquivo."
+                    ),
+                )
         elif dest.is_file() and self._matches(dest, item):
             return FileStatus(item, STATE_INSTALLED, dest)
+        try:
+            local_file(instance.game_dir, item.dest_rel)
+        except ValueError as exc:
+            return FileStatus(item, STATE_CONFLICT, detail=f"Destino recusado: {exc}")
         if dest.exists():
             return FileStatus(
                 item, STATE_CONFLICT, detail=f"Já existe um arquivo diferente em {dest}. Remova-o ou renomeie-o."
@@ -314,6 +333,14 @@ class MinecraftEngine:
 
     def check(self, instance: MinecraftInstance) -> MinecraftCheck:
         """Build the compatibility report without touching the instance."""
+        try:
+            return self._check(instance)
+        except Exception as exc:  # noqa: BLE001 - a report must always come back to the UI
+            report = MinecraftCheck(instance, self.profile(), None)
+            report.blockers.append(f"Erro ao verificar a instância: {exc!r}")
+            return report
+
+    def _check(self, instance: MinecraftInstance) -> MinecraftCheck:
         profile = self.profile()
         combo = find_combo(instance.minecraft_version, instance.loader)
         report = MinecraftCheck(instance, profile, combo)
@@ -347,7 +374,13 @@ class MinecraftEngine:
         if self.platform.startswith("linux"):
             version = self.glibc_getter()
             needed = ".".join(map(str, MIN_LINUX_GLIBC))
-            if version is None:
+            in_flatpak = "/.var/app/" in instance.instance_dir.as_posix()
+            if in_flatpak:
+                report.warnings.append(
+                    f"A instância roda dentro do Flatpak: vale a glibc do runtime do Flatpak, que precisa "
+                    f"ser {needed} ou mais nova."
+                )
+            elif version is None:
                 report.warnings.append(f"Não foi possível ler a versão da glibc (o Super Resolution exige {needed}+).")
             elif version < MIN_LINUX_GLIBC:
                 report.blockers.append(
@@ -406,6 +439,8 @@ class MinecraftEngine:
             return self._apply(instance, dry_run)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             return EngineResult(False, dry_run, error=str(exc))
+        except Exception as exc:  # noqa: BLE001 - never let a bug escape into the Qt slot
+            return EngineResult(False, dry_run, error=f"Erro inesperado: {exc!r}")
 
     def _apply(self, instance: MinecraftInstance, dry_run: bool) -> EngineResult:
         report = self.check(instance)
@@ -429,67 +464,84 @@ class MinecraftEngine:
             return EngineResult(True, True, actions, warnings)
 
         added = [dest.relative_to(game_dir).as_posix() for _, dest in targets]
-        installed = {rel: status.item.sha256 for rel, (status, _) in zip(added, targets, strict=True)}
-        manifest = self.backup.get_manifest(instance.instance_id)
-        previous = dict(manifest.extra_metadata.get("minecraft_installed", {})) if manifest else {}
-        metadata = {
-            "minecraft_profile": report.profile.id,
-            "minecraft_combo": report.combo.id if report.combo else "",
-            "minecraft_installed": previous | installed,
-        }
+        new_dirs = sorted(
+            {d for _, dest in targets for d in dest.parents if d.is_relative_to(game_dir) and d != game_dir and not d.exists()},
+            key=lambda d: len(d.parts), reverse=True,
+        )
+        previous_manifest = self.backup.get_manifest(instance.instance_id)
+        previous_profile = self.config.get_applied_profile(instance.instance_id)
+        metadata = {"minecraft_profile": report.profile.id, "minecraft_combo": report.combo.id if report.combo else ""}
         self.backup.create_snapshot(instance.instance_id, instance.name, game_dir, [], added, metadata)
+        written: list[Path] = []
         try:
             for status, dest in targets:
                 source, expected = status.source, status.item.sha256
-                assert source is not None
+                if source is None:
+                    raise ValueError(f"Origem ausente para {status.item.display_name}.")
 
                 def copy_verified(tmp: Path, src: Path = source, digest: str = expected) -> None:
-                    shutil.copy2(src, tmp)
+                    shutil.copyfile(src, tmp)
                     if compute_sha256(tmp) != digest:
                         raise OSError(f"A cópia de {src.name} não confere com o SHA-256 esperado.")
 
                 atomic_write(dest, copy_verified)
+                written.append(dest)
+            self.backup.record_deployed(instance.instance_id, game_dir, added)
             self.config.set_applied_profile(instance.instance_id, {"minecraft": report.profile.id})
             instance.applied_profile = {"minecraft": report.profile.id}
         except (OSError, ValueError) as exc:
-            rollback = self.backup.restore_original(instance.instance_id, expected_game_dir=game_dir)
-            if not rollback.success:
-                return EngineResult(False, False, error=f"{exc}. Reversão pendente: {rollback.message}")
-            instance.applied_profile = None
-            self.config.set_applied_profile(instance.instance_id, None)
-            return EngineResult(False, False, error=f"{exc}. A instância voltou ao estado anterior.")
+            pending = self._rollback(instance, written, new_dirs, previous_manifest, previous_profile)
+            if pending:
+                return EngineResult(False, False, warnings=warnings, error=f"{exc}. Reversão incompleta: {pending}")
+            return EngineResult(False, False, warnings=warnings, error=f"{exc}. A instância voltou ao estado anterior.")
         actions.append("Ative o shader no menu de shaders do Oculus/Iris e ajuste o Super Resolution (tecla F6).")
         return EngineResult(True, False, actions, warnings)
+
+    def _rollback(self, instance, written, new_dirs, previous_manifest, previous_profile) -> str:
+        """Undo only what this run did: its files, its new folders and its manifest changes."""
+        errors = []
+        for path in written:
+            try:
+                remove_file(path)
+            except OSError as exc:
+                errors.append(str(exc))
+        for directory in new_dirs:
+            try:
+                if directory.is_dir() and not any(directory.iterdir()):
+                    directory.rmdir()
+            except OSError as exc:
+                errors.append(str(exc))
+        try:
+            if previous_manifest is None:
+                if self.backup.has_backup(instance.instance_id):
+                    self.backup.discard(instance.instance_id)
+            else:
+                self.backup.write_manifest(instance.instance_id, previous_manifest)
+            self.config.set_applied_profile(instance.instance_id, previous_profile)
+            instance.applied_profile = previous_profile
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+        return " | ".join(errors)
 
     def restore(self, instance: MinecraftInstance, dry_run: bool = False) -> EngineResult:
         try:
             return self._restore(instance, dry_run)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             return EngineResult(False, dry_run, error=str(exc))
+        except Exception as exc:  # noqa: BLE001 - never let a bug escape into the Qt slot
+            return EngineResult(False, dry_run, error=f"Erro inesperado: {exc!r}")
 
     def _restore(self, instance: MinecraftInstance, dry_run: bool) -> EngineResult:
-        manifest = self.backup.get_manifest(instance.instance_id)
-        if manifest is None:
+        if not self.backup.has_backup(instance.instance_id):
             return EngineResult(False, dry_run, error="Nada a restaurar: este aplicativo não instalou arquivos nesta instância.")
         warnings: list[str] = []
-        changed = []
-        for rel, digest in dict(manifest.extra_metadata.get("minecraft_installed", {})).items():
-            path = local_file(instance.game_dir, rel)
-            if path.is_file() and self._sha256(path) != digest:
-                changed.append(rel)
-        if changed:
-            return EngineResult(
-                False, dry_run, error=(
-                    "Estes arquivos foram alterados depois da instalação e não serão apagados: "
-                    f"{', '.join(changed)}. Remova-os manualmente se quiser desfazer."
-                ),
-            )
         error = self._guard_running(instance, warnings)
         if error:
             return EngineResult(False, dry_run, warnings=warnings, error=error)
         result = self.backup.restore_original(instance.instance_id, dry_run, expected_game_dir=instance.game_dir)
         if not result.success:
             return EngineResult(False, dry_run, warnings=warnings, error=result.message)
+        warnings.extend(result.warnings)
         if not dry_run:
             self.config.set_applied_profile(instance.instance_id, None)
             instance.applied_profile = None

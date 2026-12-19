@@ -191,7 +191,7 @@ def optiscaler_ini_updates(
         upscalers = {"Dx11Upscaler": "auto", "Dx12Upscaler": "auto", "VulkanUpscaler": "auto"}
 
     fg_input = "dlssg" if game_has_native_dlssg else "upscaler"
-    if fg_mode == "fsr31_optiscaler":
+    if fg_mode == "fsr31_optiscaler" or (fg_mode == "fsr3_nukem" and not is_nvidia):
         frame_gen = {"Enabled": "true", "FGInput": fg_input, "FGOutput": "fsrfg"}
     elif fg_mode == "fsr3_nukem":
         frame_gen = {
@@ -469,6 +469,8 @@ class OverrideEngine:
             return self._apply_override(game, selection, gpu, dry_run, apply_launcher)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, YAMLError) as exc:
             return EngineResult(success=False, dry_run=dry_run, error=str(exc))
+        except Exception as exc:  # noqa: BLE001 - never let a bug escape into the Qt slot
+            return EngineResult(success=False, dry_run=dry_run, error=f"Erro inesperado: {exc!r}")
 
     def _apply_override(
         self, game: GameEntry, selection: OverrideSelection, gpu: GPUInfo,
@@ -514,7 +516,11 @@ class OverrideEngine:
         )
         needs_nukem = selection.frame_gen_mode == "fsr3_nukem" and not needs_optiscaler
 
-        if selection.frame_gen_mode == "fsr3_nukem" and not game_has_dlssg:
+        if selection.frame_gen_mode == "fsr3_nukem" and gpu.tier == GPUTier.AMD_INTEL_GENERIC:
+            warnings.append(
+                "Em GPUs AMD/Intel o dlssg-to-fsr3 é substituído pelo Frame Generation FSR 3.1 do OptiScaler."
+            )
+        elif selection.frame_gen_mode == "fsr3_nukem" and not game_has_dlssg:
             warnings.append(
                 "dlssg-to-fsr3 só funciona em jogos com DLSS Frame Generation nativo "
                 "(nvngx_dlssg.dll não foi encontrada neste jogo)."
@@ -652,7 +658,7 @@ class OverrideEngine:
                 )
                 backup_written = True
                 for mod in mod_files:
-                    atomic_write(destinations[mod.dest_rel], lambda tmp, src=mod.source: shutil.copy2(src, tmp))
+                    atomic_write(destinations[mod.dest_rel], lambda tmp, src=mod.source: shutil.copyfile(src, tmp))
                 for name, content in generated_files.items():
                     atomic_write(
                         destinations[name], lambda tmp, text=content: tmp.write_text(text, encoding="utf-8")
@@ -660,6 +666,9 @@ class OverrideEngine:
                 if launcher:
                     path, data = launcher
                     atomic_write(path, lambda tmp: tmp.write_bytes(data))
+                self.backup.record_deployed(
+                    game.game_id, game_dir, [dest.relative_to(game_dir).as_posix() for dest in destinations.values()]
+                )
                 if drs:
                     driver_save_attempted = True
                     drs.save()
@@ -678,54 +687,82 @@ class OverrideEngine:
         return EngineResult(True, False, actions, warnings, proton_cmd)
 
     def restore_game(self, game: GameEntry, dry_run: bool = False) -> EngineResult:
+        # No anti-cheat check here: removing injected files is exactly what a game that
+        # gained anti-cheat after an update needs.
         try:
-            self._check_game(game)
             return self._restore_game(game, dry_run)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             return EngineResult(False, dry_run, error=str(exc))
 
     def _restore_game(
         self, game: GameEntry, dry_run: bool, *, restore_driver: bool = True
     ) -> EngineResult:
+        """Restore files and launcher first, then the driver profile.
+
+        A driver failure (no NVIDIA driver anymore, profile deleted by the user, backup
+        opened on Linux) becomes a warning, so it never leaves mod files in the game.
+        """
         manifest = self.backup.get_manifest(game.game_id)
         metadata = manifest.extra_metadata if manifest else {}
         baseline = metadata.get("drs_baseline")
-        warnings = []
-        launcher_path = self.launcher_path(game) if metadata.get("launcher") else None
+        warnings: list[str] = []
         if self.is_windows and metadata.get("drs_profile") and not baseline:
             warnings.append(
                 "O backup antigo não inclui os valores anteriores do perfil NVIDIA. "
                 "Confira o perfil no driver para restaurar esses valores manualmente."
             )
         try:
-            with ExitStack() as stack:
-                drs = None
-                if baseline and restore_driver:
-                    if not self.is_windows:
-                        raise ValueError("Restaure o perfil NVIDIA no Windows.")
-                    executable = Path(baseline["executable"]).resolve()
-                    if not executable.is_relative_to(game.install_dir.resolve()) or not all(
-                        int(setting) in _DRS_MANAGED_IDS for setting in baseline["values"]
-                    ):
-                        raise ValueError("O backup NVIDIA inclui opções ou caminhos inesperados.")
-                    if not dry_run:
-                        drs = stack.enter_context(self.drs_session_factory())
-                        drs.stage_restore(baseline)
-                result = self.backup.restore_original(
-                    game.game_id, dry_run, expected_game_dir=game.install_dir,
-                    launcher_path=launcher_path, discard=False,
-                )
-                if not result.success:
-                    return EngineResult(False, dry_run, error=result.message)
-                if drs:
-                    drs.save()
+            launcher_path = self.launcher_path(game) if metadata.get("launcher") else None
+        except ValueError as exc:
+            launcher_path = None
+            warnings.append(f"Configuração do launcher não restaurada: {exc}")
+        result = self.backup.restore_original(
+            game.game_id, dry_run, expected_game_dir=game.install_dir,
+            launcher_path=launcher_path, discard=False,
+        )
+        if not result.success and metadata.get("launcher") and launcher_path is None:
+            result = self._restore_without_launcher(game, dry_run)
+        if not result.success:
+            return EngineResult(False, dry_run, warnings=warnings, error=result.message)
+        warnings.extend(result.warnings)
+
+        if baseline and restore_driver:
+            try:
+                if not self.is_windows:
+                    raise ValueError("o backup foi feito no Windows")
+                executable = Path(baseline["executable"]).resolve()
+                if not executable.is_relative_to(game.install_dir.resolve()) or not all(
+                    int(setting) in _DRS_MANAGED_IDS for setting in baseline["values"]
+                ):
+                    raise ValueError("o backup inclui opções ou caminhos inesperados")
                 if not dry_run:
-                    self.config.set_applied_profile(game.game_id, None)
-                    game.applied_profile = None
-                    self.backup.discard(game.game_id)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            return EngineResult(False, dry_run, error=str(exc))
+                    with self.drs_session_factory() as drs:
+                        drs.stage_restore(baseline)
+                        drs.save()
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                values = ", ".join(
+                    f"0x{int(k):08X}={'padrão' if v is None else v}"
+                    for k, v in dict(baseline.get("values", {})).items()
+                )
+                warnings.append(
+                    f"O perfil NVIDIA não foi restaurado ({exc}). Confira no NVIDIA Profile Inspector "
+                    f"o perfil '{baseline.get('profile')}' de {baseline.get('executable')}; "
+                    f"valores anteriores: {values}."
+                )
+        if not dry_run:
+            self.config.set_applied_profile(game.game_id, None)
+            game.applied_profile = None
+            self.backup.discard(game.game_id)
         return EngineResult(True, dry_run, actions=[result.message], warnings=warnings)
+
+    def _restore_without_launcher(self, game: GameEntry, dry_run: bool):
+        """Restore game files when the launcher file of the backup can no longer be located."""
+        manifest = self.backup.get_manifest(game.game_id)
+        launcher = manifest.extra_metadata.get("launcher") if manifest else None
+        path = Path(launcher["path"]) if isinstance(launcher, dict) and launcher.get("path") else None
+        return self.backup.restore_original(
+            game.game_id, dry_run, expected_game_dir=game.install_dir, launcher_path=path, discard=False,
+        )
 
     def _resolve_optiscaler(self, proxy_name: str) -> tuple[list[ModFile], str | None]:
         """Locate an OptiScaler release; `OptiScaler.dll` is deployed renamed to `proxy_name`.
@@ -772,6 +809,6 @@ class OverrideEngine:
     @staticmethod
     def _read_template(path: Path) -> str | None:
         try:
-            return path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else None
+            return path.read_text(encoding="utf-8-sig", errors="ignore") if path.is_file() else None
         except OSError:
             return None

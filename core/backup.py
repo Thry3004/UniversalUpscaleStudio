@@ -6,12 +6,16 @@ import hashlib
 import json
 import os
 import shutil
-from collections.abc import Callable
+import stat
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
+
+# Launchers such as CurseForge and Prism disable a mod by renaming it to `<name>.disabled`
+DISABLED_SUFFIX = ".disabled"
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -43,16 +47,54 @@ def local_file(root: Path, relative: str) -> Path:
     return target
 
 
+def make_writable(path: Path) -> None:
+    """Clear the Windows read-only attribute, which blocks replace and delete."""
+    if os.name != "nt":
+        return
+    try:
+        mode = path.stat().st_mode
+        if not mode & stat.S_IWRITE:
+            os.chmod(path, mode | stat.S_IWRITE)
+    except OSError:
+        pass
+
+
+def _fsync(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDWR if os.name == "nt" else os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def atomic_write(target: Path, write: Callable[[Path], object]) -> None:
-    """Prepare new content beside its destination before replacing it."""
+    """Prepare new content beside its destination, flush it, then replace the destination."""
     target.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=target.parent, delete=False) as handle:
         temporary = Path(handle.name)
     try:
         write(temporary)
+        make_writable(temporary)
+        _fsync(temporary)
+        if target.exists():
+            make_writable(target)
         os.replace(temporary, target)
     finally:
-        temporary.unlink(missing_ok=True)
+        try:
+            make_writable(temporary)
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def remove_file(path: Path) -> None:
+    make_writable(path)
+    path.unlink()
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,16 +131,25 @@ class BackupManifest:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> BackupManifest:
-        entries = [BackupFileEntry(**item) for item in data.get("files", [])]
+    def from_dict(cls, data: Any) -> BackupManifest:
+        if not isinstance(data, dict):
+            raise ValueError("O manifesto de backup não é um objeto JSON.")
+        files = data.get("files", [])
+        added = data.get("added_files", [])
+        extra = data.get("extra_metadata", {})
+        if not isinstance(files, list) or not isinstance(added, list) or not isinstance(extra, dict):
+            raise ValueError("O manifesto de backup tem campos com tipos inesperados.")
+        entries = [BackupFileEntry(**item) for item in files if isinstance(item, dict)]
+        if len(entries) != len(files):
+            raise ValueError("O manifesto de backup tem entradas inválidas.")
         return cls(
             game_id=str(data["game_id"]),
             game_name=str(data["game_name"]),
             game_dir=str(data["game_dir"]),
             created_at=str(data["created_at"]),
             files=entries,
-            added_files=[str(p) for p in data.get("added_files", [])],
-            extra_metadata=dict(data.get("extra_metadata", {})),
+            added_files=[str(p) for p in added],
+            extra_metadata=dict(extra),
         )
 
 
@@ -110,6 +161,7 @@ class RestoreResult:
     restored_files: list[str]
     removed_files: list[str]
     message: str
+    warnings: list[str] = field(default_factory=list)
 
 
 class BackupManager:
@@ -141,8 +193,14 @@ class BackupManager:
         try:
             data = json.loads(mpath.read_text(encoding="utf-8"))
             return BackupManifest.from_dict(data)
-        except (OSError, json.JSONDecodeError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
+
+    def _unreadable_message(self, game_id: str) -> str:
+        return (
+            f"O manifesto de backup em {self.manifest_path(game_id)} está ilegível. Confira os "
+            "arquivos do jogo e apague a pasta desse backup para liberar novas aplicações."
+        )
 
     def create_snapshot(
         self,
@@ -165,7 +223,7 @@ class BackupManager:
 
         existing = self.get_manifest(game_id)
         if existing is None and self.has_backup(game_id):
-            raise ValueError("O manifesto de backup existente está ilegível.")
+            raise ValueError(self._unreadable_message(game_id))
         if existing is not None and Path(existing.game_dir).resolve() != game_dir.resolve():
             raise ValueError("O manifesto pertence a outro diretório de instalação.")
         metadata = dict(extra_metadata or {})
@@ -183,7 +241,7 @@ class BackupManager:
                 raise ValueError("Restaure o snapshot anterior antes de alterar o backup do launcher.")
             launcher_path, launcher_contents = launcher
             launcher_backup = local_file(bdir, "launcher.original")
-            atomic_write(launcher_backup, lambda tmp: shutil.copy2(launcher_path, tmp))
+            atomic_write(launcher_backup, lambda tmp: shutil.copyfile(launcher_path, tmp))
             metadata["launcher"] = {
                 "path": str(launcher_path),
                 "original_hash": compute_sha256(launcher_backup),
@@ -207,8 +265,21 @@ class BackupManager:
                 manifest.added_files.append(normalized)
             known.add(normalized)
         manifest.extra_metadata.update(metadata)
-        self._write_manifest_atomic(self.manifest_path(game_id), manifest)
+        self.write_manifest(game_id, manifest)
         return manifest
+
+    def record_deployed(self, game_id: str, game_dir: Path, relative_paths: Iterable[str]) -> None:
+        """Store the SHA-256 of files just written, so restore can tell later edits apart."""
+        manifest = self.get_manifest(game_id)
+        if manifest is None:
+            return
+        deployed = dict(manifest.extra_metadata.get("deployed", {}))
+        for relative in relative_paths:
+            path = local_file(game_dir, relative)
+            if path.is_file():
+                deployed[Path(relative).as_posix()] = compute_sha256(path)
+        manifest.extra_metadata["deployed"] = deployed
+        self.write_manifest(game_id, manifest)
 
     def restore_original(
         self,
@@ -219,9 +290,15 @@ class BackupManager:
         launcher_path: Path | None = None,
         discard: bool = True,
     ) -> RestoreResult:
-        """Verify SHA-256 hashes, restore original files, and remove injected files."""
+        """Verify SHA-256 hashes, restore original files, and remove injected files.
+
+        Files changed after the app wrote them (a game update, a user edit) are kept and
+        reported as warnings instead of being overwritten or deleted.
+        """
         manifest = self.get_manifest(game_id)
         if manifest is None or manifest.game_id != game_id:
+            if self.has_backup(game_id):
+                return RestoreResult(False, [], [], self._unreadable_message(game_id))
             return RestoreResult(
                 success=False,
                 restored_files=[],
@@ -235,7 +312,21 @@ class BackupManager:
             return RestoreResult(False, [], [], "O manifesto pertence a outro jogo.")
 
         originals = []
+        warnings: list[str] = []
+        restored: list[str] = []
         launcher = manifest.extra_metadata.get("launcher")
+        deployed = manifest.extra_metadata.get("deployed", {})
+        deployed = deployed if isinstance(deployed, dict) else {}
+
+        def changed_since_apply(relative: str, path: Path) -> bool:
+            expected = deployed.get(relative)
+            if expected and path.is_file() and compute_sha256(path) != expected:
+                warnings.append(
+                    f"{relative} mudou depois da aplicação (atualização do jogo ou edição) e foi mantido."
+                )
+                return True
+            return False
+
         try:
             files_root = _local_path(bdir, "files")
             if not game_dir.is_dir():
@@ -245,10 +336,19 @@ class BackupManager:
                 backup_file = local_file(files_root, entry.backup_relative_path)
                 if not backup_file.is_file() or compute_sha256(backup_file) != entry.sha256:
                     raise ValueError(f"Falha de integridade SHA-256 em {entry.relative_path}")
+                if changed_since_apply(entry.relative_path, dest):
+                    continue
                 originals.append((dest, backup_file))
+                restored.append(entry.relative_path)
 
-            added = [local_file(game_dir, rel) for rel in manifest.added_files]
-            added = [path for path in added if path.is_file()]
+            added = []
+            for rel in manifest.added_files:
+                path = local_file(game_dir, rel)
+                if not path.is_file():
+                    disabled = local_file(game_dir, rel + DISABLED_SUFFIX)
+                    path = disabled if disabled.is_file() else path
+                if path.is_file() and not changed_since_apply(rel, path):
+                    added.append(path)
             created_dirs = [
                 _local_path(game_dir, rel) for rel in manifest.extra_metadata.get("created_dirs", [])
             ]
@@ -258,14 +358,15 @@ class BackupManager:
                 backup_file = local_file(bdir, "launcher.original")
                 if compute_sha256(backup_file) != launcher["original_hash"]:
                     raise ValueError("Falha de integridade SHA-256 no backup do launcher.")
-                if launcher_path.exists():
-                    current_hash = compute_sha256(launcher_path)
-                    if current_hash not in (launcher["original_hash"], launcher["applied_hash"]):
-                        raise ValueError(
-                            "O launcher mudou desde a aplicação. Preserve suas edições e "
-                            f"confira o backup original em {backup_file}."
-                        )
-                originals.append((launcher_path, backup_file))
+                current_hash = compute_sha256(launcher_path) if launcher_path.exists() else None
+                if current_hash not in (None, launcher["original_hash"], launcher["applied_hash"]):
+                    warnings.append(
+                        "A configuração do launcher mudou desde a aplicação e foi mantida. Remova as "
+                        f"variáveis do aplicativo à mão ou compare com o original em {backup_file}."
+                    )
+                else:
+                    originals.append((launcher_path, backup_file))
+                    restored.append(str(launcher_path))
 
             if not dry_run:
                 self._restore_files(bdir, originals, added)
@@ -277,9 +378,6 @@ class BackupManager:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             return RestoreResult(False, [], [], str(exc))
 
-        restored = [entry.relative_path for entry in manifest.files]
-        if launcher and launcher_path is not None:
-            restored.append(str(launcher_path))
         removed = [path.relative_to(game_dir).as_posix() for path in added]
         prefix = "[DRY-RUN] " if dry_run else ""
         return RestoreResult(
@@ -290,6 +388,7 @@ class BackupManager:
                 f"{prefix}Restauração concluída: {len(restored)} arquivo(s) restaurado(s), "
                 f"{len(removed)} arquivo(s) injetado(s) removido(s)."
             ),
+            warnings=warnings,
         )
 
     @staticmethod
@@ -301,16 +400,16 @@ class BackupManager:
             for index, path in enumerate([*(dest for dest, _ in originals), *added]):
                 before = Path(staging) / str(index) if path.is_file() else None
                 if before is not None:
-                    shutil.copy2(path, before)
+                    shutil.copyfile(path, before)
                 staged[path] = before
 
             written = []
             try:
                 for dest, backup_file in originals:
-                    atomic_write(dest, lambda tmp, source=backup_file: shutil.copy2(source, tmp))
+                    atomic_write(dest, lambda tmp, source=backup_file: shutil.copyfile(source, tmp))
                     written.append(dest)
                 for target in added:
-                    target.unlink()
+                    remove_file(target)
                     written.append(target)
             except OSError as exc:
                 remaining_errors = []
@@ -320,7 +419,7 @@ class BackupManager:
                         if before is None:
                             path.unlink(missing_ok=True)
                         else:
-                            atomic_write(path, lambda tmp, source=before: shutil.copy2(source, tmp))
+                            atomic_write(path, lambda tmp, source=before: shutil.copyfile(source, tmp))
                     except OSError as undo_error:
                         remaining_errors.append(str(undo_error))
                 if remaining_errors:
@@ -330,7 +429,7 @@ class BackupManager:
     @staticmethod
     def _copy_and_hash(src: Path, norm_rel: str, files_root: Path) -> BackupFileEntry:
         dest = local_file(files_root, norm_rel)
-        atomic_write(dest, lambda tmp: shutil.copy2(src, tmp))
+        atomic_write(dest, lambda tmp: shutil.copyfile(src, tmp))
         return BackupFileEntry(
             relative_path=norm_rel,
             backup_relative_path=norm_rel,
@@ -340,10 +439,13 @@ class BackupManager:
 
     def discard(self, game_id: str) -> None:
         directory = self.game_backup_dir(game_id)
-        self.manifest_path(game_id).unlink()
+        manifest = self.manifest_path(game_id)
+        make_writable(manifest)
+        manifest.unlink()
+        for path in directory.rglob("*"):
+            make_writable(path)
         shutil.rmtree(directory, ignore_errors=True)
 
-    @staticmethod
-    def _write_manifest_atomic(manifest_path: Path, manifest: BackupManifest) -> None:
+    def write_manifest(self, game_id: str, manifest: BackupManifest) -> None:
         payload = json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False)
-        atomic_write(manifest_path, lambda tmp: tmp.write_text(payload, encoding="utf-8"))
+        atomic_write(self.manifest_path(game_id), lambda tmp: tmp.write_text(payload, encoding="utf-8"))

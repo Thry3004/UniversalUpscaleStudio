@@ -52,6 +52,7 @@ from core.scanner import UserConfigManager
 
 _SUMMARY_COLORS = {
     "Instalado": ("#163a24", "#56d364"),
+    "Instalado, com problemas": ("#3b2a10", "#e3b341"),
     "Pronto para instalar": ("#1c2d48", "#79c0ff"),
     "Falta baixar": ("#3b2a10", "#e3b341"),
     "Bloqueado": ("#3b1d22", "#ffa198"),
@@ -238,8 +239,12 @@ class MinecraftPanel(QWidget):
         self.open_repo_btn.clicked.connect(self._on_open_repo)
         self.download_btn = QPushButton("Abrir páginas de download")
         self.download_btn.clicked.connect(self._on_open_downloads)
+        self.recheck_btn = QPushButton("Verificar novamente")
+        self.recheck_btn.setToolTip("Relê a instância e a pasta de downloads, por exemplo depois de baixar os arquivos.")
+        self.recheck_btn.clicked.connect(self._on_recheck)
         tools.addWidget(self.open_repo_btn)
         tools.addWidget(self.download_btn)
+        tools.addWidget(self.recheck_btn)
         tools.addStretch()
         right_layout.addLayout(tools)
 
@@ -348,7 +353,30 @@ class MinecraftPanel(QWidget):
     def _on_selection_changed(self) -> None:
         row = self._selected_row()
         self.selected = self.instances[row] if 0 <= row < len(self.instances) else None
+        if self.selected is not None:
+            # Downloads may have been added since the last scan; hashes are cached, so this is cheap
+            self.reports[self.selected.instance_id] = self.engine.check(self.selected)
+            self._fill_row(row, self.selected)
         self._show_details(self.selected)
+
+    def _refresh_selected(self) -> None:
+        instance = self.selected
+        if instance is None:
+            return
+        try:
+            refresh_contents(instance)
+        except Exception as exc:  # noqa: BLE001 - keep the UI alive and report it
+            self.log_message.emit(f"ERRO ao reler {instance.name}: {exc}")
+        instance.applied_profile = self.config.get_applied_profile(instance.instance_id)
+        self.reports[instance.instance_id] = self.engine.check(instance)
+        self._fill_row(self.instances.index(instance), instance)
+        self._show_details(instance)
+
+    def _on_recheck(self) -> None:
+        self._refresh_selected()
+        report = self.reports.get(self.selected.instance_id) if self.selected else None
+        if report is not None:
+            self.log_message.emit(f"{self.selected.name}: {report.summary}.")
 
     def _show_details(self, instance: MinecraftInstance | None) -> None:
         profile = self.engine.profile()
@@ -423,6 +451,7 @@ class MinecraftPanel(QWidget):
         has_backup = bool(instance and self.engine.backup.has_backup(instance.instance_id))
         self.restore_btn.setEnabled(idle and has_backup)
         self.download_btn.setEnabled(bool(report and any(f.state == STATE_MISSING for f in report.files)))
+        self.recheck_btn.setEnabled(idle and instance is not None)
 
     # Actions ---------------------------------------------------------------------------
 
@@ -435,13 +464,8 @@ class MinecraftPanel(QWidget):
             self.log_message.emit(f"ERRO: {result.error}")
             if not result.dry_run:
                 QMessageBox.warning(self, "Minecraft", result.error)
-        if self.selected is not None and not result.dry_run:
-            refresh_contents(self.selected)
-            self.selected.applied_profile = self.config.get_applied_profile(self.selected.instance_id)
-            self.reports[self.selected.instance_id] = self.engine.check(self.selected)
-            row = self.instances.index(self.selected)
-            self._fill_row(row, self.selected)
-            self._show_details(self.selected)
+        if not result.dry_run:
+            self._refresh_selected()
 
     def _on_apply(self) -> None:
         if self.selected is not None:
