@@ -89,7 +89,7 @@ No Linux, **Copiar Comando de Inicialização** gera as opções do Steam. Apliq
 - **Clair Obscur: Expedition 33:** Unreal Engine 5, renderiza em `Sandfall\Binaries\Win64\SandFall-Win64-Shipping.exe`. Com o dlssg_for_sm86 em jogos UE5 e driver 621.x, o app avisa do problema de cintilação que o autor do mod registra nesses drivers.
 - **Elden Ring:** sem DLSS nativo e com Easy Anti-Cheat; continua bloqueado, com a explicação de que mods de upscaler/FG só funcionam offline com o EAC desligado, o que o app não faz.
 
-Esses três foram preparados com instalações simuladas nos testes (layout das versões da Steam). O Clair Obscur também foi testado em jogo (RTX 3060, driver 621.47): adicionado pelo `Expedition33_Steam.exe` da raiz, o aplicativo usa o executável `-Shipping` e o dlssg_for_sm86 liga o DLSS FG 2x, confirmado pelo log do mod.
+Esses três foram preparados com instalações simuladas nos testes (layout das versões da Steam). O Clair Obscur também foi testado em jogo (RTX 3060, driver 621.47): adicionado pelo `Expedition33_Steam.exe` da raiz, o aplicativo usa o executável `-Shipping` e o dlssg_for_sm86 liga o DLSS FG 2x, confirmado pelo log do mod. O Cyberpunk 2077 (2.3 com Phantom Liberty, mesma RTX 3060) também: com o mod aplicado, a opção "DLSS Frame Generation" passa a aparecer em Gráfico > Geração de quadros; depois de escolhê-la e reiniciar o jogo (ele pede), o log mostra o DLSS-G 2x criado.
 
 **Testado de ponta a ponta:** The Witcher 3 (Steam, DX12) numa RTX 3060 com OptiScaler 0.9.5 e o dlssg-to-fsr3 incluído: 170 FPS exibidos com Frame Generation contra 104 sem, no mesmo ponto do jogo.
 

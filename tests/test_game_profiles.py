@@ -116,7 +116,7 @@ def test_clair_obscur_unreal_engine_5(tmp_path: Path) -> None:
     res = engine.apply_override(game, OverrideSelection("K", "dlss_fg_sm86", "D", 2), RTX_3060_621, dry_run=True)
     assert res.success, res.error
     assert any("621.47" in w and "Unreal Engine 5" in w for w in res.warnings)
-    assert any("Binaries\\Win64" in a for a in res.actions)
+    assert any(str(Path("Binaries", "Win64")) in a for a in res.actions)
 
 
 def test_elden_ring_stays_blocked_with_an_explanation(tmp_path: Path) -> None:
