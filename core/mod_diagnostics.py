@@ -14,6 +14,20 @@ from pathlib import Path
 OPTISCALER_LOG = "OptiScaler.log"
 NUKEM_LOG = "dlssg_to_fsr3.log"
 MOD_LOG_FILES = (OPTISCALER_LOG, NUKEM_LOG)
+SM86_LOG = ("dlssg_sm86", "logs", "dlssg_sm86.log")
+
+# dlssg_for_sm86 log events (README "Common Log Events") that mean frame generation cannot run
+_SM86_BLOCKERS = {
+    "driver_below_floor": "Driver NVIDIA anterior ao R580: atualize o driver.",
+    "configuration_invalid": "Valor inválido no dlssg_sm86.ini: o módulo foi desligado.",
+    "foreign_fg_mod": "Outro mod de Frame Generation foi detectado (OptiScaler, dlssg-to-fsr3...): mantenha só um.",
+    "fg_gate_hags_disabled": (
+        "O Agendamento de GPU acelerado por hardware (HAGS) está desligado no Windows, e o Streamline "
+        "recusa o DLSS FG sem ele. Ative em Configurações > Sistema > Tela > Gráficos > Alterar configurações padrão de gráficos > Agendamento de GPU acelerado por hardware, e reinicie o PC."
+    ),
+    "fg_gate_crash": "O jogo caiu com o mod carregado (veja fg_gate_crash no log).",
+    "No DLSSG Support": "O backend do mod não carregou (No DLSSG Support).",
+}
 
 STATUS_FG_ACTIVE = "fg_active"
 STATUS_LOADED = "loaded"
@@ -48,8 +62,69 @@ def _mtime(path: Path) -> datetime | None:
         return None
 
 
+def _last_session(text: str) -> str:
+    """The mod appends every game launch to the same log: keep the latest "log_session"."""
+    start = text.rfind('"event":"log_session"')
+    return text[text.rfind("\n", 0, start) + 1:] if start >= 0 else text
+
+
+def _diagnose_sm86(text: str, log_time: datetime | None) -> ModDiagnosis:
+    text = _last_session(text)
+    details: list[str] = []
+    version = re.search(r"v?(\d+\.\d+\.\d+(?:-[\w.]+)?)", text)
+    if version:
+        details.append(f"dlssg_for_sm86 {version.group(1)} carregado.")
+    # "max_generated_frames":5 is the backend's capability; the INI value shows up as the reason below
+    multiplier = re.findall(r'"multi_frame_reason":"max_generated_frames_(\d)"', text)
+    if multiplier:
+        details.append(f"Multiplicador configurado: {int(multiplier[-1]) + 1}x.")
+    blockers = dict(_SM86_BLOCKERS)
+    runtime_lines = [line for line in text.splitlines() if '"game_runtime_generation"' in line]
+    if any("takes over" not in line for line in runtime_lines):  # early DLSS-G passed through untouched
+        blockers["game_runtime_generation"] = (
+            "O jogo traz um DLSS-G antigo (3.8 ou anterior), que o mod deixa passar sem destravar."
+        )
+    for marker, message in blockers.items():
+        if marker in text:
+            details.append(message)
+            return ModDiagnosis(
+                STATUS_BLOCKED, f"dlssg_for_sm86 carregou, mas o Frame Generation não roda: {message}",
+                details, log_time,
+            )
+    # feature 11 is DLSS-G: the call that turns frame generation on, as the game made it
+    created = re.search(r'"event":"fg_gate_create_feature","feature_id":11[^\n]*"succeeded":true', text)
+    if created:
+        frames = re.search(r'"multi_frame_count_max":(\d+)', created.group(0))
+        if frames:
+            details.append(f"O jogo criou o Frame Generation em {int(frames.group(1)) + 1}x.")
+    evaluates = [int(n) for n in re.findall(r"evaluates\W+(\d+)", text)]
+    if created or any(evaluates):
+        return ModDiagnosis(
+            STATUS_FG_ACTIVE,
+            "Frame Generation ativo: o DLSS FG da NVIDIA está gerando quadros pelo dlssg_for_sm86.",
+            details, log_time,
+        )
+    return ModDiagnosis(
+        STATUS_LOADED,
+        "dlssg_for_sm86 carregado. Ligue o DLSS Frame Generation no menu gráfico do jogo e entre numa "
+        "partida; depois clique em 'Ler logs do mod'.",
+        details, log_time,
+    )
+
+
 def diagnose(deploy_dir: Path, applied_at: datetime | None = None) -> ModDiagnosis:
     """Summarize the last game session with the mod installed in `deploy_dir`."""
+    sm86_path = deploy_dir.joinpath(*SM86_LOG)
+    sm86 = _read(sm86_path)
+    if sm86:
+        sm86_time = _mtime(sm86_path)
+        if applied_at is not None and sm86_time is not None and sm86_time < applied_at:
+            return ModDiagnosis(
+                STATUS_STALE,
+                "Os logs são de antes da última aplicação: abra o jogo de novo para atualizar o diagnóstico.",
+                log_time=sm86_time,
+            )
+        return _diagnose_sm86(sm86, sm86_time)
     opti_path, nukem_path = deploy_dir / OPTISCALER_LOG, deploy_dir / NUKEM_LOG
     opti, nukem = _read(opti_path), _read(nukem_path)
     times = [t for t in (_mtime(opti_path) if opti else None, _mtime(nukem_path) if nukem else None) if t]

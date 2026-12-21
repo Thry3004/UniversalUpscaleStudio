@@ -289,10 +289,13 @@ class BackupManager:
         expected_game_dir: Path | None = None,
         launcher_path: Path | None = None,
         discard: bool = True,
+        rewritten_by_mod: frozenset[str] = frozenset(),
     ) -> RestoreResult:
         """Verify SHA-256 hashes, restore original files, and remove injected files.
 
-        Files changed after the app wrote them (a game update, a user edit) are kept and
+        `rewritten_by_mod` lists file names (case-insensitive) the deployed mod itself rewrites
+        while the game runs (OptiScaler saves its INI): they are restored/removed even if changed.
+        Other files changed after the app wrote them (a game update, a user edit) are kept and
         reported as warnings instead of being overwritten or deleted.
         """
         manifest = self.get_manifest(game_id)
@@ -318,7 +321,11 @@ class BackupManager:
         deployed = manifest.extra_metadata.get("deployed", {})
         deployed = deployed if isinstance(deployed, dict) else {}
 
+        rewritable = {name.casefold() for name in rewritten_by_mod}
+
         def changed_since_apply(relative: str, path: Path) -> bool:
+            if Path(relative).name.casefold() in rewritable:
+                return False
             expected = deployed.get(relative)
             if expected and path.is_file() and compute_sha256(path) != expected:
                 warnings.append(

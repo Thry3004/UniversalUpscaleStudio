@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.backup import BackupManager
+from core.game_profiles import known_game
 from core.gpu_detector import (
     GPUInfo,
     SystemGraphicsStatus,
@@ -40,7 +41,13 @@ from core.gpu_detector import (
     detect_system_graphics_status,
 )
 from core.mod_import import import_release
-from core.override_engine import EngineResult, OverrideEngine, OverrideSelection
+from core.override_engine import (
+    FG_MULTIPLIERS,
+    MULTIPLIER_FG_MODES,
+    EngineResult,
+    OverrideEngine,
+    OverrideSelection,
+)
 from core.paths import AppPaths, ensure_directories, get_app_paths
 from core.presets_catalog import (
     DLSS_SR_PRESETS,
@@ -257,6 +264,19 @@ class MainWindow(QMainWindow):
         self.frame_gen_combo.currentIndexChanged.connect(lambda: self._on_dropdown_changed("frame_gen"))
         right_layout.addWidget(self.frame_gen_combo)
 
+        self.fg_multiplier_label = QLabel("Multiplicador do Frame Generation")
+        right_layout.addWidget(self.fg_multiplier_label)
+        self.fg_multiplier_combo = QComboBox()
+        for multiplier in FG_MULTIPLIERS:
+            self.fg_multiplier_combo.addItem(f"{multiplier}x", multiplier)
+        self.fg_multiplier_combo.setToolTip(
+            "Quadros exibidos por quadro real. 2x tem a menor latência e menos artefatos; 3x e 4x pedem "
+            "FPS base alto. Só vale para o DLSS FG desbloqueado (dlssg_for_sm86): os modos FSR 3 geram 2x."
+        )
+        self.fg_multiplier_combo.currentIndexChanged.connect(lambda: self._on_dropdown_changed("frame_gen"))
+        right_layout.addWidget(self.fg_multiplier_combo)
+        self._sync_fg_multiplier()
+
         right_layout.addWidget(QLabel("3. Modelo Ray Reconstruction (Ray Tracing)"))
         self.ray_recon_combo = QComboBox()
         self.ray_recon_combo.currentIndexChanged.connect(lambda: self._on_dropdown_changed("ray_recon"))
@@ -347,9 +367,16 @@ class MainWindow(QMainWindow):
             dlss_sr_preset=str(self.dlss_sr_combo.currentData() or "default"),
             frame_gen_mode=str(self.frame_gen_combo.currentData() or "none"),
             ray_recon_preset=str(self.ray_recon_combo.currentData() or "default"),
+            fg_multiplier=int(self.fg_multiplier_combo.currentData() or FG_MULTIPLIERS[0]),
         )
 
+    def _sync_fg_multiplier(self) -> None:
+        enabled = str(self.frame_gen_combo.currentData() or "none") in MULTIPLIER_FG_MODES
+        self.fg_multiplier_combo.setEnabled(enabled)
+        self.fg_multiplier_label.setEnabled(enabled)
+
     def _on_dropdown_changed(self, focus_category: str) -> None:
+        self._sync_fg_multiplier()
         self._update_inspector(focus_category=focus_category)
 
     def _update_inspector(self, focus_category: str) -> None:
@@ -363,7 +390,8 @@ class MainWindow(QMainWindow):
             "frame_gen": fg,
             "ray_recon": rr,
         }
-        self.inspector_card.update_inspection(focused_map[focus_category], self.gpu, (sr, fg, rr))
+        multiplier = sel.fg_multiplier if sel.frame_gen_mode in MULTIPLIER_FG_MODES else None
+        self.inspector_card.update_inspection(focused_map[focus_category], self.gpu, (sr, fg, rr), multiplier)
 
         if not self.platform.startswith("win"):
             game = self.selected_game
@@ -471,7 +499,8 @@ class MainWindow(QMainWindow):
             if game.applied_profile:
                 prof_txt = (
                     f"SR:{game.applied_profile.get('dlss_sr', '?')} "
-                    f"FG:{game.applied_profile.get('frame_gen', '?')} "
+                    f"FG:{game.applied_profile.get('frame_gen', '?')}"
+                    f"{' ' + game.applied_profile['fg_multiplier'] + 'x' if game.applied_profile.get('fg_multiplier') else ''} "
                     f"RR:{game.applied_profile.get('ray_recon', '?')}"
                 )
             else:
@@ -506,11 +535,19 @@ class MainWindow(QMainWindow):
         self.selected_path_label.setText(str(game.install_dir) if game else "")
         if game and game.anti_cheat.detected:
             self.log(f"[Escudo Anti-Cheat] '{game.name}' bloqueado: {', '.join(game.anti_cheat.systems)}")
+            known = known_game(game)
+            if known is not None and known.blocked_note:
+                self.log(f"[{known.name}] {known.blocked_note}")
         if reset_selection:
             profile = (game.applied_profile or {}) if game else {}
             self._set_combo_by_data(self.dlss_sr_combo, profile.get("dlss_sr", "default"))
             self._set_combo_by_data(self.frame_gen_combo, profile.get("frame_gen", "none"))
             self._set_combo_by_data(self.ray_recon_combo, profile.get("ray_recon", "default"))
+            multiplier = str(profile.get("fg_multiplier", FG_MULTIPLIERS[0]))
+            self._set_combo_by_data(
+                self.fg_multiplier_combo, int(multiplier) if multiplier.isdigit() else FG_MULTIPLIERS[0]
+            )
+            self._sync_fg_multiplier()
         self._refresh_mod_status()
         self._update_game_actions()
 

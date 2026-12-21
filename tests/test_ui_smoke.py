@@ -56,6 +56,14 @@ def test_main_window_live_inspector_anticheat_and_dry_run(tmp_path: Path) -> Non
 
     win.frame_gen_combo.setCurrentIndex(win.frame_gen_combo.findData("fsr31_optiscaler"))
     assert "OptiScaler" in win.inspector_card.title_label.text()
+    assert win.fg_multiplier_combo.isEnabled() is False  # FSR 3 modes only generate 2x
+
+    win.frame_gen_combo.setCurrentIndex(win.frame_gen_combo.findData("dlss_fg_sm86"))
+    assert win.fg_multiplier_combo.isEnabled() is True
+    assert win.current_selection().fg_multiplier == 2
+    win.fg_multiplier_combo.setCurrentIndex(win.fg_multiplier_combo.findData(4))
+    assert win.current_selection().fg_multiplier == 4
+    win.frame_gen_combo.setCurrentIndex(win.frame_gen_combo.findData("fsr31_optiscaler"))
 
     # Selecting Anti-Cheat game disables Apply button
     win.games_table.selectRow(1)

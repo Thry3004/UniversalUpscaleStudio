@@ -499,6 +499,56 @@ def detect_gpu(platform_override: str | None = None) -> GPUInfo:
     )
 
 
+def _hags_from_driver() -> bool | None:
+    """Ask the display driver (read-only) whether HAGS is on: D3DKMT WDDM 2.7 caps, as Streamline does.
+
+    The HwSchMode registry value is often absent (Windows default), so it cannot tell on its own.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Luid(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class _AdapterInfo(ctypes.Structure):
+            _fields_ = [("hAdapter", ctypes.c_uint32), ("AdapterLuid", _Luid),
+                        ("NumOfSources", wintypes.ULONG), ("bPrecisePresentRegionsPreferred", wintypes.BOOL)]
+
+        class _EnumAdapters2(ctypes.Structure):
+            _fields_ = [("NumAdapters", wintypes.ULONG), ("pAdapters", ctypes.POINTER(_AdapterInfo))]
+
+        class _QueryAdapterInfo(ctypes.Structure):
+            _fields_ = [("hAdapter", ctypes.c_uint32), ("Type", ctypes.c_int),
+                        ("pPrivateDriverData", ctypes.c_void_p), ("PrivateDriverDataSize", ctypes.c_uint)]
+
+        class _CloseAdapter(ctypes.Structure):
+            _fields_ = [("hAdapter", ctypes.c_uint32)]
+
+        gdi32 = ctypes.WinDLL("gdi32")
+        enum = _EnumAdapters2()
+        if gdi32.D3DKMTEnumAdapters2(ctypes.byref(enum)) != 0 or not enum.NumAdapters:
+            return None
+        adapters = (_AdapterInfo * enum.NumAdapters)()
+        enum.pAdapters = adapters
+        if gdi32.D3DKMTEnumAdapters2(ctypes.byref(enum)) != 0:
+            return None
+        kmtqaitype_wddm_2_7_caps = 70
+        states: list[bool] = []
+        for adapter in adapters[: enum.NumAdapters]:
+            caps = ctypes.c_uint32(0)
+            query = _QueryAdapterInfo(adapter.hAdapter, kmtqaitype_wddm_2_7_caps,
+                                      ctypes.cast(ctypes.byref(caps), ctypes.c_void_p), ctypes.sizeof(caps))
+            try:
+                if gdi32.D3DKMTQueryAdapterInfo(ctypes.byref(query)) == 0 and caps.value & 0x1:
+                    states.append(bool(caps.value & 0x2))  # HwSchSupported / HwSchEnabled
+            finally:
+                gdi32.D3DKMTCloseAdapter(ctypes.byref(_CloseAdapter(adapter.hAdapter)))
+        return any(states) if states else None
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
 def detect_system_graphics_status(
     platform_override: str | None = None,
     gpu: GPUInfo | None = None,
@@ -518,9 +568,12 @@ def detect_system_graphics_status(
                 hags_enabled = {1: False, 2: True}.get(int(val))
         except Exception:
             hags_enabled = None
+        from_driver = _hags_from_driver() if plat == sys.platform.lower() else None
+        if from_driver is not None:
+            hags_enabled = from_driver
 
         if hags_enabled is True:
-            summary = "HAGS: Ativo (HwSchMode=2)"
+            summary = "HAGS: Ativo"
         elif hags_enabled is False:
             summary = "HAGS: Desativado (recomendado ativar para FG)"
         else:

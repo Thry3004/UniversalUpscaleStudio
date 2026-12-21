@@ -166,12 +166,13 @@ def test_read_only_files_do_not_break_apply_or_restore(tmp_path: Path) -> None:
     engine, mods = _engine(tmp_path)
     game = _optiscaler_game(tmp_path, mods)
     os.chmod(mods / "OptiScaler.dll", stat.S_IREAD)
-    original = game.install_dir / "dxgi.dll"
+    original = game.install_dir / "OptiScaler.ini"  # a file the mod replaces (the INI it generates)
     original.write_bytes(b"ORIGINAL")
     os.chmod(original, stat.S_IREAD)
 
     assert engine.apply_override(game, OverrideSelection("default", "fsr31_optiscaler"), RTX_3060).success
-    assert original.read_bytes() == b"OPTISCALER"
+    assert (game.install_dir / "dxgi.dll").read_bytes() == b"OPTISCALER"
+    assert original.read_bytes() != b"ORIGINAL"
     result = engine.restore_game(game)
     assert result.success, result.error
     assert original.read_bytes() == b"ORIGINAL"
@@ -434,3 +435,48 @@ def test_mods_turn_off_nvidia_app_dll_overrides_and_restore_them(tmp_path: Path)
     assert any("NVIDIA App" in w for w in res.warnings)
     assert engine.restore_game(game).success
     assert driver.current == {DRS_DLSS_SR_DLL_OVERRIDE: 1, DRS_STREAMLINE_OVERRIDE: 1, DRS_DLSS_SR_PRESET_LETTER: 11}
+
+
+def _remix_game(tmp_path: Path) -> GameEntry:
+    game_dir = tmp_path / "PortalRTX"
+    trex = game_dir / "bin" / ".trex"
+    trex.mkdir(parents=True)
+    (game_dir / "hl2.exe").write_bytes(b"MZ32")
+    (trex / "NvRemixBridge.exe").write_bytes(b"MZ64")
+    (trex / "nvngx_dlssg.dll").write_bytes(b"G")
+    return GameEntry("portal", "Portal with RTX", "Steam", game_dir, executable=game_dir / "hl2.exe")
+
+
+def test_remix_games_target_the_bridge_process(tmp_path: Path) -> None:
+    driver = FakeDrs()
+    engine, mods = _engine(tmp_path, drs=lambda: driver)
+    _optiscaler_release(mods, with_nukem=True)
+    game = _remix_game(tmp_path)
+    trex = game.install_dir / "bin" / ".trex"
+
+    for mode in ("fsr3_nukem", "fsr31_optiscaler"):
+        res = engine.apply_override(game, OverrideSelection("K", mode, "D"), RTX_3060)
+        assert not res.success and "RTX Remix" in res.error
+    assert not any(trex.glob("*.ini")) and not (trex / "version.dll").exists()
+
+    staged = []
+    driver.stage = lambda exe, profile, values: staged.append(exe) or {
+        "executable": str(exe), "profile": profile, "created": False, "values": {str(k): None for k in values},
+    }
+    res = engine.apply_override(game, OverrideSelection("K", "none", "D"), RTX_3060)
+    assert res.success, res.error
+    assert staged and Path(staged[0]).name == "NvRemixBridge.exe"
+    assert any("RTX Remix" in w for w in res.warnings)
+
+
+def test_restore_removes_the_ini_optiscaler_rewrote_at_runtime(tmp_path: Path) -> None:
+    engine, mods = _engine(tmp_path, drs=lambda: FakeDrs())
+    _optiscaler_release(mods, with_nukem=True)
+    game = _streamline_game(tmp_path)
+    trex = game.executable.parent
+    assert engine.apply_override(game, OverrideSelection("K", "fsr31_optiscaler", "D"), RTX_3060).success
+    (trex / "OptiScaler.ini").write_text("[XeFG]\nSaved=by OptiScaler\n", encoding="utf-8")
+    res = engine.restore_game(game)
+    assert res.success, res.error
+    assert not (trex / "OptiScaler.ini").exists()
+    assert not any("OptiScaler.ini" in w for w in res.warnings)

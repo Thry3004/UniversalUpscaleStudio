@@ -17,6 +17,7 @@ def test_all_required_presets_exist_and_have_descriptions() -> None:
         "none",
         "fsr3_nukem",
         "fsr31_optiscaler",
+        "dlss_fg_sm86",
         "native_dlss_fg",
     ]
 

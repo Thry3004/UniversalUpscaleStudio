@@ -3,7 +3,7 @@
 Aplicação desktop multiplataforma em Python + **PySide6 (Qt6 — Dark Mode)** para **Windows 10/11** e **Linux / CachyOS (Wayland e X11)**, projetada para detectar automaticamente sua GPU e gerenciar bibliotecas de jogos com segurança, permitindo configurar individualmente:
 
 1. **DLSS Super Resolution** (`Padrão`, `E`, `F`, `J`, `K`, `M`, `L`)
-2. **Frame Generation** (`Sem FG`, `FSR 3 via dlssg-to-fsr3`, `FSR 3.1 Universal via OptiScaler`, `Nativo DLSS FG / MFG`)
+2. **Frame Generation** (`Sem FG`, `FSR 3 via dlssg-to-fsr3`, `FSR 3.1 Universal via OptiScaler`, `DLSS FG NVIDIA desbloqueado (dlssg_for_sm86)` com multiplicador 2x/3x/4x, `Nativo DLSS FG / MFG`)
 3. **Ray Tracing / Ray Reconstruction** (`Padrão`, `A/B/C`, `D`, `E`, `F`)
 
 Na aba **Minecraft**, o aplicativo encontra instâncias do Minecraft Java e instala ou remove o conjunto testado de upscaling (mod Super Resolution + shader Sundial Lite). Ver [Minecraft](#minecraft).
@@ -23,6 +23,7 @@ UniversalUpscaleStudio/
 │   ├── scanner.py                 # Scanner multi-lojas (Steam, Epic, GOG, Xbox, Heroic, Lutris) + pastas customizadas
 │   ├── backup.py                  # Snapshot transacional com SHA-256 + Restauração em 1 clique
 │   ├── override_engine.py         # Motor Windows (DRS/NVAPI + DLLs) e Linux (Proton/DXVK-NVAPI + Heroic/Lutris)
+│   ├── game_profiles.py           # Cyberpunk 2077, Clair Obscur, Elden Ring: exe, mods vizinhos, bloqueios
 │   ├── mod_diagnostics.py         # Lê os logs do OptiScaler / dlssg-to-fsr3 (FG ativo ou bloqueado)
 │   ├── mod_import.py              # Importa releases baixadas (.zip/.7z/.rar/.jar) para a mods_repo
 │   ├── minecraft_scanner.py       # Instâncias do Minecraft (CurseForge, Prism Launcher, pastas custom)
@@ -46,7 +47,7 @@ UniversalUpscaleStudio/
 
 | Perfil (`GPUTier`) | Placas | Recomendações Dinâmicas |
 | :--- | :--- | :--- |
-| `NVIDIA_TURING_AMPERE` | RTX 20 / RTX 30 (ex.: RTX 3060) | **DLSS SR Preset K** (padrão ouro), **RR Preset D**, FG via **FSR 3 (`dlssg-to-fsr3`)** ou **OptiScaler (FSR 3.1)**. Alerta que Presets M/L têm custo extra sem FP8. |
+| `NVIDIA_TURING_AMPERE` | RTX 20 / RTX 30 (ex.: RTX 3060) | **DLSS SR Preset K** (padrão ouro), **RR Preset D**, FG via **FSR 3 (`dlssg-to-fsr3`)**, **OptiScaler (FSR 3.1)** ou o **DLSS FG da própria NVIDIA destravado pelo `dlssg_for_sm86`** (2x, 3x ou 4x, só DirectX 12). Alerta que Presets M/L têm custo extra sem FP8. |
 | `NVIDIA_ADA` | RTX 40 | **DLSS SR Presets K/M/L**, **RR Preset F** (Path Tracing), **DLSS Frame Generation 2x nativo**. |
 | `NVIDIA_BLACKWELL` | RTX 50 | Todos os presets Transformer (incluindo **Preset L**) com aceleração FP4/FP8 e **DLSS Multi Frame Generation (4x/6x)**. |
 | `AMD_INTEL_GENERIC` | AMD Radeon / Intel Arc | Bloqueia overrides exclusivos NVIDIA e roteia automaticamente via **OptiScaler (FSR 3.1 / XeSS + FSR 3.1 FG)**. |
@@ -60,7 +61,8 @@ Por questões de licença, este repositório **não distribui** DLLs proprietár
 ```
 mods_repo/
 ├── OptiScaler/               # release do OptiScaler extraída inteira (precisa de OptiScaler.dll)
-└── dlssg-to-fsr3/            # release Universal, inteira ou com uma variante de DLL
+├── dlssg-to-fsr3/            # release Universal, inteira ou com uma variante de DLL
+└── dlssg_for_sm86/           # version.dll + dlssg_sm86.ini + pasta dlssg_sm86\ (release dlssg-release-*-x64.zip)
 ```
 
 - O OptiScaler (testado com a 0.9.5) usa o INI da release como modelo. Os arquivos de execução vão para a pasta do executável, com `OptiScaler.dll` renomeado para `dxgi.dll` por padrão. A opção `optiscaler_proxy` no `config.json` permite escolher outro nome compatível. A disponibilidade de Frame Generation depende do jogo, da API e da versão do OptiScaler. [Releases do OptiScaler](https://github.com/optiscaler/OptiScaler/releases) · [Opções de Frame Generation](https://github.com/optiscaler/OptiScaler/wiki/Frame-Generation-Options)
@@ -78,7 +80,20 @@ No Linux, **Copiar Comando de Inicialização** gera as opções do Steam. Apliq
 
 **Diagnóstico do mod.** Depois de abrir o jogo, a aba de jogos mostra o que os logs do OptiScaler e do dlssg-to-fsr3 dizem: mod carregado, Frame Generation ativo ou bloqueado (por exemplo pelo override do NVIDIA App). O INI gerado liga o log do OptiScaler no nível Info, e a restauração apaga esses logs.
 
+**DLSS FG desbloqueado (dlssg_for_sm86).** Nas RTX 20/30, o modo "DLSS FG NVIDIA desbloqueado" instala o [dlssg_for_sm86](https://github.com/sdli1995/dlssg_for_sm86) ao lado do executável e roda o Frame Generation oficial da NVIDIA (runtime 310.9.16) com kernels CUDA para SM75/SM86. O seletor **Multiplicador do Frame Generation** grava `MaxGeneratedFrames` no `dlssg_sm86.ini` (2x = 1, 3x = 2, 4x = 3); o padrão é 2x, que tem a menor latência. Só funciona em DirectX 12, em jogos que já têm DLSS FG no menu, com driver R580 ou mais novo, e é recusado em RTX Remix (Vulkan), GPUs AMD/Intel, RTX 40/50 (que têm FG nativo) e Linux. O diagnóstico lê `dlssg_sm86\logs\dlssg_sm86.log`, e a restauração apaga também as pastas `logs\` e `jit\` que o mod cria. Nunca use em jogos online. **Exige o HAGS ligado** (Agendamento de GPU acelerado por hardware): sem ele o Streamline recusa o DLSS FG e a opção fica cinza no jogo. O aplicativo lê o estado do HAGS direto do driver e avisa ao aplicar; o diagnóstico mostra `fg_gate_hags_disabled`. Testado no Witcher 3 numa RTX 3060 (driver 621.47, HAGS ligado), dlssg_for_sm86 0.4.3-bugfix2 em 2x: a opção "Geração de quadro DLSS" fica disponível no jogo e o log registra a criação do DLSS-G (`fg_gate_create_feature`, feature 11). Comparação na mesma sessão, mesmo save e HAGS ligado: **DLSS FG 2x 169,0 FPS (104,8 sem FG)** contra **FSR 3 via dlssg-to-fsr3 175,5 FPS (106,8 sem FG)**; o FSR 3 rende cerca de 4% a mais, e o DLSS FG traz a interpolação da própria NVIDIA e os multiplicadores 3x/4x. Com o HAGS desligado, o mod carrega mas o FG fica bloqueado.
+
+**Convivência com outros mods.** Antes de instalar um proxy (`version.dll`, `winmm.dll`, `dxgi.dll`...), o aplicativo verifica se já existe um arquivo com esse nome que não foi ele que colocou, como o Cyber Engine Tweaks (`version.dll`), o RED4ext (`winmm.dll`) ou o ReShade (`dxgi.dll`). Nesse caso usa o próximo nome livre: as alternativas da release do dlssg_for_sm86 (`winmm`, `dbghelp`, `dinput8`, `dxgi`, `d3d12`), as variantes do dlssg-to-fsr3 ou os outros nomes aceitos pelo OptiScaler. Se não sobrar nenhum, recusa e explica.
+
+**Jogos com tratamento específico** (`core/game_profiles.py`):
+- **Cyberpunk 2077:** renderiza em `bin\x64\Cyberpunk2077.exe` (o `REDprelauncher.exe` da raiz é o lançador), usa Streamline com DLSS SR, RR e FG, e costuma ter CET e RED4ext na mesma pasta.
+- **Clair Obscur: Expedition 33:** Unreal Engine 5, renderiza em `Sandfall\Binaries\Win64\SandFall-Win64-Shipping.exe`. Com o dlssg_for_sm86 em jogos UE5 e driver 621.x, o app avisa do problema de cintilação que o autor do mod registra nesses drivers.
+- **Elden Ring:** sem DLSS nativo e com Easy Anti-Cheat; continua bloqueado, com a explicação de que mods de upscaler/FG só funcionam offline com o EAC desligado, o que o app não faz.
+
+Esses três foram preparados com instalações simuladas nos testes (layout das versões da Steam). O Clair Obscur também foi testado em jogo (RTX 3060, driver 621.47): adicionado pelo `Expedition33_Steam.exe` da raiz, o aplicativo usa o executável `-Shipping` e o dlssg_for_sm86 liga o DLSS FG 2x, confirmado pelo log do mod.
+
 **Testado de ponta a ponta:** The Witcher 3 (Steam, DX12) numa RTX 3060 com OptiScaler 0.9.5 e o dlssg-to-fsr3 incluído: 170 FPS exibidos com Frame Generation contra 104 sem, no mesmo ponto do jogo.
+
+**Jogos RTX Remix** (Portal with RTX e similares): o DLSS roda no processo `bin\.trex\NvRemixBridge.exe` (Vulkan, 64 bits), não no executável do jogo, e o app aplica o perfil NVIDIA nele. Frame Generation por mod é recusado nesses jogos: testado numa RTX 3060, o dlssg-to-fsr3 derruba o jogo quando o Remix liga o FG, e o FSR 3.1 FG do OptiScaler 0.9.5 não ativa em Vulkan.
 
 ---
 

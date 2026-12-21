@@ -8,13 +8,14 @@ Use **Importar mod...** no aplicativo (aceita `.zip`, `.7z`, `.rar` e `.jar`) ou
 | :--- | :--- | :--- |
 | `OptiScaler/` | Release completa extraída (contém `OptiScaler.dll`, `OptiScaler.ini` e DLLs auxiliares) | [GitHub - optiscaler/OptiScaler](https://github.com/optiscaler/OptiScaler/releases) |
 | `dlssg-to-fsr3/` | `dlssg_to_fsr3_amd_is_better.dll` + `version.dll` (ou `winhttp.dll` / `dbghelp.dll`) | [GitHub - Nukem9/dlssg-to-fsr3](https://github.com/Nukem9/dlssg-to-fsr3/releases) / [Nexus Mods](https://www.nexusmods.com/site/mods/738) |
-
+| `dlssg_for_sm86/` | `version.dll`, `dlssg_sm86.ini` e a pasta `dlssg_sm86\` inteira (a release `dlssg-release-*-x64.zip`, ~139 MB) | [GitHub - sdli1995/dlssg_for_sm86](https://github.com/sdli1995/dlssg_for_sm86/releases) |
 | `minecraft/` | `super_resolution-forge-1.20.1-0.9.3-alpha.2+opengl.jar` e `Sundial Lite v1.3.0.zip`, sem extrair | [Super Resolution](https://modrinth.com/mod/superresolution/version/hWRg19ci) · [Sundial Lite](https://modrinth.com/shader/sundial-lite/version/GCU8kDH0) |
 
 Como o app usa cada um:
 
 - **OptiScaler.** Os arquivos de execução vão para a pasta do `.exe`, com `OptiScaler.dll` renomeado para `dxgi.dll` por padrão. A chave `optiscaler_proxy` aceita `dxgi.dll`, `winmm.dll`, `d3d12.dll`, `dbghelp.dll`, `version.dll`, `wininet.dll` ou `winhttp.dll`. O INI da release serve de modelo e o comando do Proton usa o proxy selecionado.
 - **dlssg-to-fsr3.** Extraia a release Universal com as subpastas `dll_version`, `dll_winhttp` ou `dll_dbghelp`. Também é possível colocar as duas DLLs de uma variante diretamente na pasta do mod. O jogo precisa ter DLSS Frame Generation.
+- **dlssg_for_sm86.** O `version.dll`, a pasta `dlssg_sm86\` (sem `logs\` e `jit\`) e um `dlssg_sm86.ini` gerado a partir do da release vão para a pasta do `.exe`. O INI recebe o multiplicador escolhido no app (`MaxGeneratedFrames`), `Engine=DLSS` e log no nível 2. As pastas `alternatives\`, `docs\` e os manuais não são copiados.
 
 - **Minecraft.** Os arquivos são reconhecidos pelo SHA-256, mesmo com outro nome. Um arquivo com o nome certo e conteúdo diferente é recusado. A aba Minecraft tem os botões **Abrir pasta de downloads** e **Abrir páginas de download**.
 

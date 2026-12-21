@@ -24,6 +24,10 @@ from core.override_engine import (
     NUKEM_SUBDIR,
     OPTISCALER_DLL,
     OPTISCALER_SUBDIR,
+    SM86_INI,
+    SM86_PAYLOAD_DIR,
+    SM86_PROXY,
+    SM86_SUBDIR,
     EngineResult,
 )
 
@@ -92,6 +96,11 @@ def _find(root: Path, name: str) -> list[Path]:
 
 
 def _release_root(staging: Path) -> tuple[str, Path] | None:
+    # dlssg_for_sm86 first: its dlssg_sm86\\ folder may also ship DLLs other releases look for
+    for ini in sorted(_find(staging, SM86_INI), key=lambda p: len(p.parts)):
+        root = ini.parent
+        if (root / SM86_PAYLOAD_DIR).is_dir() and (root / SM86_PROXY).is_file():
+            return SM86_SUBDIR, root
     opti = _find(staging, OPTISCALER_DLL)
     if opti:
         return OPTISCALER_SUBDIR, min(opti, key=lambda p: len(p.parts)).parent
@@ -148,8 +157,8 @@ def _import(archive: Path, mods_repo: Path, seven_zip: Path | None) -> EngineRes
         found = _release_root(staging)
         if found is None:
             raise ValueError(
-                f"{archive.name} não parece uma release do OptiScaler ({OPTISCALER_DLL}) nem do "
-                f"dlssg-to-fsr3 ({NUKEM_DLL})."
+                f"{archive.name} não parece uma release do OptiScaler ({OPTISCALER_DLL}), do "
+                f"dlssg-to-fsr3 ({NUKEM_DLL}) nem do dlssg_for_sm86 ({SM86_INI} + {SM86_PAYLOAD_DIR})."
             )
         subdir, root = found
         target = mods_repo / subdir

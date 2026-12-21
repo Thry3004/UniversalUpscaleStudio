@@ -139,7 +139,7 @@ def read_pe_file_version(dll_path: Path) -> str:
         return "Desconhecida"
 
 
-def find_upscaler_dlls(game_dir: Path, max_depth: int = 5) -> list[UpscalerDLL]:
+def find_upscaler_dlls(game_dir: Path, max_depth: int = 8) -> list[UpscalerDLL]:
     """Recursively locate known upscaler DLLs inside a game folder."""
     if not game_dir.exists() or not game_dir.is_dir():
         return []
@@ -587,6 +587,25 @@ def scan_custom_folder(folder: Path, max_depth: int = 3) -> list[GameEntry]:
     return found_games
 
 
+def unreal_shipping_executable(exe: Path) -> Path | None:
+    """For an Unreal Engine root exe (a bootstrapper beside Engine\\), return the binary that renders.
+
+    UE games ship `<Project>\\Binaries\\Win64\\<Project>-Win64-Shipping.exe`; the exe at the root only
+    starts it, so DLL proxies and NVIDIA profiles placed next to it never take effect.
+    """
+    root = exe.parent
+    if exe.name.casefold().endswith("-shipping.exe") or not (root / "Engine").is_dir():
+        return None
+    try:
+        candidates = [
+            path for path in root.glob("*/Binaries/Win64/*-Shipping.exe")
+            if path.parts[-4].casefold() != "engine" and path.is_file()
+        ]
+    except OSError:
+        return None
+    return max(candidates, key=lambda path: (path.stat().st_size, str(path).casefold()), default=None)
+
+
 def scan_single_executable(exe_path: Path) -> GameEntry | None:
     """Create a GameEntry from a user-selected standalone executable."""
     if exe_path.suffix.casefold() != ".exe" or not exe_path.is_file():
@@ -612,6 +631,10 @@ def _build_game_entry(
     exe = executable.resolve() if executable else None
     if exe is None or not exe.is_relative_to(resolved_dir):
         exe = find_primary_executable(resolved_dir)
+    if exe is not None:
+        shipping = unreal_shipping_executable(exe)
+        if shipping is not None and shipping.resolve().is_relative_to(resolved_dir):
+            exe = shipping.resolve()
     dlls = find_upscaler_dlls(resolved_dir)
     ac_report = merge_reports(scan_anti_cheat(resolved_dir), store_anti_cheat(source, store_app_id))
     return GameEntry(
