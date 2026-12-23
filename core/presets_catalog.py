@@ -297,6 +297,26 @@ def _rec_fg_fsr31_optiscaler(tier: GPUTier) -> PresetRecommendation:
     )
 
 
+def _rec_fg_dlss_sm86(tier: GPUTier) -> PresetRecommendation:
+    if tier == GPUTier.NVIDIA_TURING_AMPERE:
+        return PresetRecommendation(
+            status="recommended",
+            badge="FG NVIDIA real (RTX 20/30)",
+            mensagem="FG da NVIDIA (2x a 4x) em jogos DX12 com DLSS FG. Driver R580+.",
+        )
+    if tier == GPUTier.AMD_INTEL_GENERIC:
+        return PresetRecommendation(
+            status="unsupported",
+            badge="Exclusivo NVIDIA RTX 20/30",
+            mensagem="O dlssg_for_sm86 roda o DLSS FG da NVIDIA via CUDA: não funciona em GPUs AMD/Intel. Use FSR 3.1 (OptiScaler).",
+        )
+    return PresetRecommendation(
+        status="unsupported",
+        badge="Desnecessário (RTX 40/50)",
+        mensagem="Sua GPU já tem DLSS Frame Generation nativo: use 'Nativo NVIDIA DLSS FG / MFG'.",
+    )
+
+
 def _rec_fg_native_dlss(tier: GPUTier) -> PresetRecommendation:
     if tier == GPUTier.AMD_INTEL_GENERIC:
         return PresetRecommendation(
@@ -541,6 +561,20 @@ FRAME_GENERATION_PRESETS: tuple[PresetItem, ...] = (
         requires_nvidia=False,
         requires_native_fg=False,
         _recommender=_rec_fg_fsr31_optiscaler,
+    ),
+    PresetItem(
+        id="dlss_fg_sm86",
+        nome="DLSS FG NVIDIA desbloqueado (dlssg_for_sm86 — RTX 20/30)",
+        categoria="frame_gen",
+        arquitetura="nvngx_dlssg 310.9.16 oficial + kernels CUDA SM75/SM86",
+        impacto_performance="2x, 3x ou 4x; multiplicadores altos pedem FPS base alto",
+        descricao_tecnica="Proxy version.dll que libera o DLSS FG da NVIDIA. Só DX12; nunca em jogos online.",
+        drs_value=None,
+        drs_name=None,
+        optiscaler_value=None,
+        requires_nvidia=True,
+        requires_native_fg=False,
+        _recommender=_rec_fg_dlss_sm86,
     ),
     PresetItem(
         id="native_dlss_fg",

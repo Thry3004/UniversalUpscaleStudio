@@ -86,6 +86,7 @@ class LiveInspectorCard(QFrame):
         focused_preset: PresetItem,
         gpu: GPUInfo,
         active_triplet: tuple[PresetItem, PresetItem, PresetItem],
+        fg_multiplier: int | None = None,
     ) -> None:
         """Refresh the inspector card for the active preset and GPU tier."""
         rec = focused_preset.recomendacao_dinamica(gpu.tier)
@@ -108,7 +109,7 @@ class LiveInspectorCard(QFrame):
 
         sr, fg, rr = active_triplet
         self.summary_label.setText(
-            f"Perfil selecionado: DLSS SR [{sr.id}]  •  Frame Gen [{fg.id}]  •  Ray Recon [{rr.id}]"
+            f"Perfil selecionado: DLSS SR [{sr.id}]  •  Frame Gen [{fg.id}{f' {fg_multiplier}x' if fg_multiplier else ''}]  •  Ray Recon [{rr.id}]"
         )
 
 

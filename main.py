@@ -67,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     paths = ensure_directories(get_app_paths())
     lock = QLockFile(str(paths.config_dir / "app.lock"))
     lock.setStaleLockTime(0)
-    if not lock.tryLock():
+    if not lock.tryLock(0):
         QMessageBox.information(
             None, "Universal Upscale Studio",
             "Outra instância está usando esta configuração ou não foi possível bloqueá-la.",

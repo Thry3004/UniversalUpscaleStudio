@@ -71,6 +71,11 @@ def _get_text(value: _Text) -> str:
     return bytes(value).decode("utf-16-le").split("\0", 1)[0]
 
 
+def application_name(executable: Path) -> str:
+    """Name used for the driver application entry: the lowercase native Windows path."""
+    return str(executable).replace("/", "\\").lower()
+
+
 class NvidiaDrsSession:
     """A DRS session stages changes in memory until save() is called."""
 
@@ -113,18 +118,21 @@ class NvidiaDrsSession:
             raise OSError(f"NVIDIA DRS {name}: código {status}.")
 
     def _find(self, executable: Path) -> _Handle:
-        profile = _Handle()
-        app = _versioned(_Application, 4)
-        name = _Text()
-        _set_text(name, executable.as_posix().lower())
-        status = self._call(
-            "FindApplicationByName", 0xEEE566B2,
-            (_Handle, ct.POINTER(ct.c_uint16), ct.POINTER(_Handle), ct.POINTER(_Application)),
-            self.session, name, ct.byref(profile), ct.byref(app), check=False,
-        )
-        if status != _APP_NOT_FOUND:
-            self._check("FindApplicationByName", status)
-        return profile
+        # Entries created by older versions of this app used forward slashes
+        for candidate in dict.fromkeys((application_name(executable), executable.as_posix().lower())):
+            profile = _Handle()
+            app = _versioned(_Application, 4)
+            name = _Text()
+            _set_text(name, candidate)
+            status = self._call(
+                "FindApplicationByName", 0xEEE566B2,
+                (_Handle, ct.POINTER(ct.c_uint16), ct.POINTER(_Handle), ct.POINTER(_Application)),
+                self.session, name, ct.byref(profile), ct.byref(app), check=False,
+            )
+            if status != _APP_NOT_FOUND:
+                self._check("FindApplicationByName", status)
+                return profile
+        return _Handle()
 
     def _profile_info(self, handle: _Handle) -> _Profile:
         profile = _versioned(_Profile)
@@ -177,7 +185,7 @@ class NvidiaDrsSession:
                 self.session, ct.byref(profile), ct.byref(handle),
             )
             app = _versioned(_Application, 4)
-            _set_text(app.name, executable.as_posix().lower())
+            _set_text(app.name, application_name(executable))
             _set_text(app.friendly_name, executable.stem)
             self._call(
                 "CreateApplication", 0x4347A9DE, (_Handle, _Handle, ct.POINTER(_Application)),

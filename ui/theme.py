@@ -8,6 +8,10 @@ QWidget {
     font-size: 13px;
 }
 
+QLabel, QCheckBox {
+    background-color: transparent;
+}
+
 QMainWindow, QDialog {
     background-color: #0f1117;
 }
@@ -100,7 +104,13 @@ QPushButton#DangerButton {
     font-weight: 600;
 }
 
-QPushButton#DangerButton:hover {
+QPushButton#DangerButton:disabled {
+    background-color: #161b22;
+    color: #6e7681;
+    border-color: #30363d;
+}
+
+QPushButton#DangerButton:hover:!disabled {
     background-color: #56232a;
 }
 
@@ -182,5 +192,43 @@ QScrollBar::handle:vertical {
     background: #30363d;
     border-radius: 5px;
     min-height: 24px;
+}
+
+QTabWidget::pane {
+    border: none;
+    top: -1px;
+}
+
+QTabBar::tab {
+    background-color: #161b22;
+    color: #8b949e;
+    border: 1px solid #262c36;
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 7px 16px;
+    margin-right: 4px;
+    font-weight: 600;
+}
+
+QTabBar::tab:selected {
+    background-color: #1c2433;
+    color: #f0f6fc;
+    border-color: #2f81f7;
+}
+
+QTabBar::tab:hover:!selected {
+    color: #e6edf3;
+}
+
+QScrollArea#DetailScroll, QWidget#DetailBody {
+    background-color: transparent;
+    border: none;
+}
+
+QFrame#ProfileCard {
+    background-color: #0d1117;
+    border: 1px solid #262c36;
+    border-radius: 8px;
 }
 """

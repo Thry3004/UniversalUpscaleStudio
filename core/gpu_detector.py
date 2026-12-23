@@ -10,6 +10,9 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+# Detection runs from a windowed (console-less) build; don't flash console windows
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 class GPUTier(str, Enum):
     """Hardware capability profile used for dynamic preset recommendations."""
@@ -77,7 +80,7 @@ def classify_gpu_tier(model: str, vendor: str = "") -> GPUTier:
         return GPUTier.NVIDIA_BLACKWELL
     if "ADA GENERATION" in upper_model or re.search(r"\bRTX\s*\d{4}\s*ADA\b", upper_model):
         return GPUTier.NVIDIA_ADA
-    if "QUADRO" in upper_model and "RTX" in upper_model:
+    if ("QUADRO" in upper_model and "RTX" in upper_model) or "TITAN RTX" in upper_model:
         return GPUTier.NVIDIA_TURING_AMPERE
     if re.search(r"\bRTX\s*A\d{3,4}\b", upper_model):
         return GPUTier.NVIDIA_TURING_AMPERE
@@ -93,6 +96,63 @@ def classify_gpu_tier(model: str, vendor: str = "") -> GPUTier:
             return GPUTier.NVIDIA_TURING_AMPERE
 
     return GPUTier.AMD_INTEL_GENERIC
+
+
+def nvidia_architecture(model: str) -> str | None:
+    """Return the NVIDIA RTX architecture: `turing`, `ampere`, `ada`, `blackwell` or None.
+
+    The `NVIDIA_TURING_AMPERE` tier groups RTX 20 and RTX 30; some features (such as
+    the frame generation unlock used for Minecraft) only apply to one of them.
+    """
+    upper = (model or "").upper()
+    tier = classify_gpu_tier(model, "NVIDIA" if "NVIDIA" in upper or "GEFORCE" in upper else "")
+    if tier == GPUTier.NVIDIA_BLACKWELL:
+        return "blackwell"
+    if tier == GPUTier.NVIDIA_ADA:
+        return "ada"
+    if tier != GPUTier.NVIDIA_TURING_AMPERE:
+        return None
+    if re.search(r"\bRTX\s*A\d{3,4}\b", upper):
+        return "ampere"
+    if "QUADRO" in upper or "TITAN RTX" in upper:
+        return "turing"
+    match = _RTX_SERIES_RE.search(upper)
+    # RTX 2050 is an Ampere chip (GA107) despite its name
+    if match and (3000 <= int(match.group(1)) < 4000 or int(match.group(1)) == 2050):
+        return "ampere"
+    return "turing"
+
+
+# Matched against the model name (WMI / NVML) and against lspci descriptions, which
+# carry the chip codename, e.g. "Cezanne [Radeon Vega Series / Radeon Vega Mobile Series]".
+_INTEGRATED_PATTERNS = (
+    re.compile(r"\b(?:UHD|HD) GRAPHICS\b"),
+    re.compile(r"\bIRIS\b"),
+    re.compile(r"^INTEL(?:\(R\))? GRAPHICS$"),
+    # Meteor/Lunar Lake iGPU ("Arc Graphics", "Arc 140V"); discrete cards are "Arc A770"
+    re.compile(r"\bARC(?:\(TM\))? (?:GRAPHICS|\d{3}V)\b"),
+    re.compile(r"\bRADEON(?:\(TM\))? GRAPHICS$"),  # Ryzen APUs
+    re.compile(r"\bRADEON(?:\(TM\))? (?:RX )?(?:VEGA \d+ GRAPHICS|\d{3}M)\b"),
+    re.compile(r"\bVEGA MOBILE\b"),
+    re.compile(
+        r"\b(?:RAVEN|PICASSO|RENOIR|LUCIENNE|CEZANNE|BARCELO|REMBRANDT|MENDOCINO|"
+        r"PHOENIX|HAWK POINT|STRIX|VAN GOGH)\d*\b"
+    ),
+)
+
+
+def is_integrated_gpu(gpu: GPUInfo) -> bool:
+    """Heuristically tell whether the GPU is integrated graphics (APU / iGPU)."""
+    if gpu.supports_dlss_sr:
+        return False
+    raw = re.sub(r"\s+", " ", gpu.model.upper()).strip()
+    bare = re.sub(r"\s*\([^)]*\)$", "", re.sub(r"\s*\[[^\]]*\]", "", raw)).strip()
+    if any(pattern.search(text) for pattern in _INTEGRATED_PATTERNS for text in (raw, bare)):
+        return True
+    # Shared-memory adapters report little dedicated VRAM
+    vendor = gpu.vendor.upper()
+    shared_vendor = any(name in vendor for name in ("AMD", "ADVANCED MICRO DEVICES", "INTEL"))
+    return shared_vendor and 0 < gpu.vram_mb <= 1024
 
 
 def build_gpu_info(
@@ -173,9 +233,9 @@ def _lspci_gpus(output: str) -> list[tuple[str, GPUInfo]]:
 
 
 def _linux_gpu_priority(gpu: GPUInfo) -> tuple:
-    model = gpu.model.upper()
-    discrete = gpu.supports_dlss_sr or "ARC" in model or "RADEON RX" in model
-    return (discrete, *_gpu_priority(gpu), gpu.vendor != "Unknown")
+    # The proprietary NVIDIA driver exposes no VRAM in sysfs while APUs do, so VRAM
+    # alone would pick the iGPU on hybrid laptops.
+    return (not is_integrated_gpu(gpu), *_gpu_priority(gpu), gpu.vendor != "Unknown")
 
 
 def parse_lspci_output(output: str) -> GPUInfo | None:
@@ -230,6 +290,7 @@ def _probe_nvidia_smi() -> GPUInfo | None:
             text=True,
             timeout=5,
             check=False,
+            creationflags=_NO_WINDOW,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return parse_nvidia_smi_output(proc.stdout)
@@ -274,6 +335,7 @@ def _probe_windows_wmi() -> GPUInfo | None:
             text=True,
             timeout=8,
             check=False,
+            creationflags=_NO_WINDOW,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             data = json.loads(proc.stdout)
@@ -348,6 +410,8 @@ def _select_best_windows_controller(items: list[dict]) -> GPUInfo | None:
             score += 20
         if "MICROSOFT BASIC" in name.upper():
             score -= 50
+        if is_integrated_gpu(info):
+            score -= 25
         score += min(10, vram_mb // 1024)
         scored.append((score, info))
 
@@ -360,7 +424,10 @@ def _select_best_windows_controller(items: list[dict]) -> GPUInfo | None:
 def _probe_linux_sysfs_and_lspci(drm_root: Path = Path("/sys/class/drm")) -> GPUInfo | None:
     pci_gpus = {}
     try:
-        proc = subprocess.run(["lspci", "-Dnnk"], capture_output=True, text=True, timeout=5, check=False)
+        proc = subprocess.run(
+            ["lspci", "-Dnnk"], capture_output=True, text=True, timeout=5, check=False,
+            creationflags=_NO_WINDOW,
+        )
         if proc.returncode == 0:
             pci_gpus = dict(_lspci_gpus(proc.stdout))
     except (OSError, subprocess.TimeoutExpired):
@@ -414,14 +481,12 @@ def detect_gpu(platform_override: str | None = None) -> GPUInfo:
         if generic_nvidia is None:
             generic_nvidia = result
 
-    if plat.startswith("win"):
-        wmi_result = _probe_windows_wmi()
-        if wmi_result is not None:
-            return wmi_result
-    else:
-        linux_result = _probe_linux_sysfs_and_lspci()
-        if linux_result is not None:
-            return linux_result
+    platform_result = _probe_windows_wmi() if plat.startswith("win") else _probe_linux_sysfs_and_lspci()
+    if platform_result is not None:
+        # On hybrid laptops a dedicated NVIDIA card without DLSS (e.g. GTX 1650) still beats the iGPU
+        if generic_nvidia is not None and is_integrated_gpu(platform_result):
+            return generic_nvidia
+        return platform_result
 
     if generic_nvidia is not None:
         return generic_nvidia
@@ -432,6 +497,56 @@ def detect_gpu(platform_override: str | None = None) -> GPUInfo:
         driver_version="N/A",
         detection_source="fallback",
     )
+
+
+def _hags_from_driver() -> bool | None:
+    """Ask the display driver (read-only) whether HAGS is on: D3DKMT WDDM 2.7 caps, as Streamline does.
+
+    The HwSchMode registry value is often absent (Windows default), so it cannot tell on its own.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Luid(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class _AdapterInfo(ctypes.Structure):
+            _fields_ = [("hAdapter", ctypes.c_uint32), ("AdapterLuid", _Luid),
+                        ("NumOfSources", wintypes.ULONG), ("bPrecisePresentRegionsPreferred", wintypes.BOOL)]
+
+        class _EnumAdapters2(ctypes.Structure):
+            _fields_ = [("NumAdapters", wintypes.ULONG), ("pAdapters", ctypes.POINTER(_AdapterInfo))]
+
+        class _QueryAdapterInfo(ctypes.Structure):
+            _fields_ = [("hAdapter", ctypes.c_uint32), ("Type", ctypes.c_int),
+                        ("pPrivateDriverData", ctypes.c_void_p), ("PrivateDriverDataSize", ctypes.c_uint)]
+
+        class _CloseAdapter(ctypes.Structure):
+            _fields_ = [("hAdapter", ctypes.c_uint32)]
+
+        gdi32 = ctypes.WinDLL("gdi32")
+        enum = _EnumAdapters2()
+        if gdi32.D3DKMTEnumAdapters2(ctypes.byref(enum)) != 0 or not enum.NumAdapters:
+            return None
+        adapters = (_AdapterInfo * enum.NumAdapters)()
+        enum.pAdapters = adapters
+        if gdi32.D3DKMTEnumAdapters2(ctypes.byref(enum)) != 0:
+            return None
+        kmtqaitype_wddm_2_7_caps = 70
+        states: list[bool] = []
+        for adapter in adapters[: enum.NumAdapters]:
+            caps = ctypes.c_uint32(0)
+            query = _QueryAdapterInfo(adapter.hAdapter, kmtqaitype_wddm_2_7_caps,
+                                      ctypes.cast(ctypes.byref(caps), ctypes.c_void_p), ctypes.sizeof(caps))
+            try:
+                if gdi32.D3DKMTQueryAdapterInfo(ctypes.byref(query)) == 0 and caps.value & 0x1:
+                    states.append(bool(caps.value & 0x2))  # HwSchSupported / HwSchEnabled
+            finally:
+                gdi32.D3DKMTCloseAdapter(ctypes.byref(_CloseAdapter(adapter.hAdapter)))
+        return any(states) if states else None
+    except (OSError, AttributeError, ValueError):
+        return None
 
 
 def detect_system_graphics_status(
@@ -453,9 +568,12 @@ def detect_system_graphics_status(
                 hags_enabled = {1: False, 2: True}.get(int(val))
         except Exception:
             hags_enabled = None
+        from_driver = _hags_from_driver() if plat == sys.platform.lower() else None
+        if from_driver is not None:
+            hags_enabled = from_driver
 
         if hags_enabled is True:
-            summary = "HAGS: Ativo (HwSchMode=2)"
+            summary = "HAGS: Ativo"
         elif hags_enabled is False:
             summary = "HAGS: Desativado (recomendado ativar para FG)"
         else:

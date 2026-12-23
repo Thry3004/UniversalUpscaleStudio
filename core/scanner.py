@@ -11,12 +11,19 @@ import struct
 import sys
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from core.backup import atomic_write
 from core.paths import AppPaths
-from core.security import AntiCheatReport, merge_reports, scan_anti_cheat, store_anti_cheat
+from core.security import (
+    AntiCheatReport,
+    is_redirect,
+    merge_reports,
+    scan_anti_cheat,
+    store_anti_cheat,
+)
 
 UPSCALER_DLL_NAMES: dict[str, str] = {
     "nvngx_dlss.dll": "DLSS SR",
@@ -112,8 +119,9 @@ def read_pe_file_version(dll_path: Path) -> str:
     if len(data) < 64 or data[:2] != b"MZ":
         return "Desconhecida"
 
-    # VS_FIXEDFILEINFO signature is 0xFEEF04BD (little-endian: BD 04 EF FE)
-    sig_offset = data.find(b"\xbd\x04\xef\xfe")
+    # VS_FIXEDFILEINFO: signature 0xFEEF04BD (BD 04 EF FE) followed by dwStrucVersion
+    # 0x00010000; checking both skips the same 4 bytes appearing inside code.
+    sig_offset = data.find(b"\xbd\x04\xef\xfe\x00\x00\x01\x00")
     if sig_offset == -1 or sig_offset + 52 > len(data):
         return "Desconhecida"
 
@@ -131,7 +139,7 @@ def read_pe_file_version(dll_path: Path) -> str:
         return "Desconhecida"
 
 
-def find_upscaler_dlls(game_dir: Path, max_depth: int = 5) -> list[UpscalerDLL]:
+def find_upscaler_dlls(game_dir: Path, max_depth: int = 8) -> list[UpscalerDLL]:
     """Recursively locate known upscaler DLLs inside a game folder."""
     if not game_dir.exists() or not game_dir.is_dir():
         return []
@@ -142,6 +150,7 @@ def find_upscaler_dlls(game_dir: Path, max_depth: int = 5) -> list[UpscalerDLL]:
         root_path = Path(root)
         if len(root_path.relative_to(game_dir).parts) >= max_depth:
             dirs[:] = []
+        dirs[:] = [d for d in dirs if not is_redirect(root_path / d)]
         for fname in files:
             low = fname.lower()
             if low in UPSCALER_DLL_NAMES:
@@ -173,6 +182,7 @@ def find_primary_executable(game_dir: Path, max_depth: int = 3) -> Path | None:
         depth = len(root_path.relative_to(game_dir).parts)
         if depth >= max_depth:
             dirs[:] = []
+        dirs[:] = [d for d in dirs if not is_redirect(root_path / d)]
         for fname in files:
             if not fname.lower().endswith(".exe"):
                 continue
@@ -450,20 +460,28 @@ def scan_heroic_linux(heroic_config_dir: Path) -> list[GameEntry]:
         except (OSError, json.JSONDecodeError):
             pass
 
-    # 2. GOG Store via Heroic
+    # 2. GOG Store via Heroic (installed.json has only the numeric product id; titles live in library.json)
     gog_installed = heroic_config_dir / "gog_store" / "installed.json"
+    gog_titles: dict[str, str] = {}
+    try:
+        library = json.loads((heroic_config_dir / "gog_store" / "library.json").read_text(encoding="utf-8", errors="ignore"))
+        for item in library.get("games", []) if isinstance(library, dict) else []:
+            if isinstance(item, dict) and item.get("app_name") and item.get("title"):
+                gog_titles[str(item["app_name"])] = str(item["title"])
+    except (OSError, ValueError):
+        pass
     if gog_installed.exists():
         try:
             data = json.loads(gog_installed.read_text(encoding="utf-8", errors="ignore"))
             items = data.get("installed", []) if isinstance(data, dict) else []
             for info in items:
-                if not isinstance(info, dict):
+                if not isinstance(info, dict) or info.get("is_dlc") is True:
                     continue
                 location = info.get("install_path")
                 if not isinstance(location, str) or not location:
                     continue
                 install_path = Path(location)
-                title = str(info.get("appName") or install_path.name)
+                title = gog_titles.get(str(info.get("appName") or "")) or install_path.name
                 if install_path.is_absolute() and install_path.is_dir():
                     games.append(
                         _build_game_entry(
@@ -553,6 +571,7 @@ def scan_custom_folder(folder: Path, max_depth: int = 3) -> list[GameEntry]:
     for directory, dirs, _ in os.walk(folder):
         root = Path(directory)
         depth = len(root.relative_to(folder).parts)
+        dirs[:] = [d for d in dirs if not is_redirect(root / d)]
         direct_exe = find_primary_executable(root, max_depth=0)
         has_game_files = direct_exe is not None or bool(find_upscaler_dlls(root, max_depth=0))
         if not has_game_files:
@@ -566,6 +585,25 @@ def scan_custom_folder(folder: Path, max_depth: int = 3) -> list[GameEntry]:
         elif depth >= max_depth:
             dirs.clear()
     return found_games
+
+
+def unreal_shipping_executable(exe: Path) -> Path | None:
+    """For an Unreal Engine root exe (a bootstrapper beside Engine\\), return the binary that renders.
+
+    UE games ship `<Project>\\Binaries\\Win64\\<Project>-Win64-Shipping.exe`; the exe at the root only
+    starts it, so DLL proxies and NVIDIA profiles placed next to it never take effect.
+    """
+    root = exe.parent
+    if exe.name.casefold().endswith("-shipping.exe") or not (root / "Engine").is_dir():
+        return None
+    try:
+        candidates = [
+            path for path in root.glob("*/Binaries/Win64/*-Shipping.exe")
+            if path.parts[-4].casefold() != "engine" and path.is_file()
+        ]
+    except OSError:
+        return None
+    return max(candidates, key=lambda path: (path.stat().st_size, str(path).casefold()), default=None)
 
 
 def scan_single_executable(exe_path: Path) -> GameEntry | None:
@@ -593,6 +631,10 @@ def _build_game_entry(
     exe = executable.resolve() if executable else None
     if exe is None or not exe.is_relative_to(resolved_dir):
         exe = find_primary_executable(resolved_dir)
+    if exe is not None:
+        shipping = unreal_shipping_executable(exe)
+        if shipping is not None and shipping.resolve().is_relative_to(resolved_dir):
+            exe = shipping.resolve()
     dlls = find_upscaler_dlls(resolved_dir)
     ac_report = merge_reports(scan_anti_cheat(resolved_dir), store_anti_cheat(source, store_app_id))
     return GameEntry(
@@ -608,27 +650,58 @@ def _build_game_entry(
     )
 
 
+_LIST_KEYS = ("custom_folders", "custom_executables", "minecraft_instance_dirs", "offline_games")
+
+
 class UserConfigManager:
     """Persists custom folders, standalone executables, and applied profiles in config.json."""
 
     def __init__(self, config_file: Path) -> None:
         self.config_file = config_file
+        self.load_warning: str | None = None
         self.data: dict[str, Any] = self._load()
 
-    def _load(self) -> dict[str, Any]:
-        if self.config_file.exists():
-            try:
-                loaded = json.loads(self.config_file.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    return loaded
-            except (OSError, json.JSONDecodeError):
-                pass
+    @staticmethod
+    def _defaults() -> dict[str, Any]:
         return {
             "custom_folders": [],
             "custom_executables": [],
+            "minecraft_instance_dirs": [],
+            "offline_games": [],
             "applied_profiles": {},
             "dry_run": False,
         }
+
+    def _load(self) -> dict[str, Any]:
+        if not self.config_file.exists():
+            return self._defaults()
+        try:
+            loaded = json.loads(self.config_file.read_text(encoding="utf-8-sig"))
+            if not isinstance(loaded, dict):
+                raise ValueError("o conteúdo não é um objeto JSON")
+        except OSError as exc:
+            self.load_warning = f"Não foi possível ler {self.config_file} ({exc}). Usando a configuração padrão."
+            return self._defaults()
+        except ValueError as exc:  # invalid JSON or text encoding
+            kept = self.config_file.with_name(
+                f"{self.config_file.name}.corrupt-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+            )
+            try:
+                os.replace(self.config_file, kept)
+                where = f"O arquivo original foi guardado em {kept}."
+            except OSError:
+                where = "Não foi possível guardar uma cópia do arquivo original."
+            self.load_warning = f"config.json ilegível ({exc}). {where} Usando a configuração padrão."
+            return self._defaults()
+        data = self._defaults() | loaded
+        for key in _LIST_KEYS:
+            value = data.get(key)
+            data[key] = [str(v) for v in value if isinstance(v, str)] if isinstance(value, list) else []
+        profiles = data.get("applied_profiles")
+        data["applied_profiles"] = (
+            {str(k): v for k, v in profiles.items() if isinstance(v, dict)} if isinstance(profiles, dict) else {}
+        )
+        return data
 
     def save(self) -> None:
         self.config_file.parent.mkdir(parents=True, exist_ok=True)
@@ -662,6 +735,36 @@ class UserConfigManager:
             self.save()
             return True
         return False
+
+    @property
+    def minecraft_instance_dirs(self) -> list[str]:
+        return list(self.data.get("minecraft_instance_dirs", []))
+
+    def add_minecraft_instance_dir(self, folder: Path) -> bool:
+        norm = str(folder.resolve())
+        folders = self.minecraft_instance_dirs
+        if norm in folders:
+            return False
+        folders.append(norm)
+        self.data["minecraft_instance_dirs"] = folders
+        self.save()
+        return True
+
+    def is_offline_game(self, game_id: str) -> bool:
+        """The user released this anti-cheat game for offline use with mods."""
+        return game_id in self.data.get("offline_games", [])
+
+    def set_offline_game(self, game_id: str, offline: bool) -> None:
+        games = [g for g in self.data.get("offline_games", []) if g != game_id]
+        if offline:
+            games.append(game_id)
+        before = self.data.get("offline_games", [])
+        self.data["offline_games"] = games
+        try:
+            self.save()
+        except OSError:
+            self.data["offline_games"] = before
+            raise
 
     def get_applied_profile(self, game_id: str) -> dict[str, str] | None:
         profiles = self.data.get("applied_profiles", {})
