@@ -650,7 +650,7 @@ def _build_game_entry(
     )
 
 
-_LIST_KEYS = ("custom_folders", "custom_executables", "minecraft_instance_dirs")
+_LIST_KEYS = ("custom_folders", "custom_executables", "minecraft_instance_dirs", "offline_games")
 
 
 class UserConfigManager:
@@ -667,6 +667,7 @@ class UserConfigManager:
             "custom_folders": [],
             "custom_executables": [],
             "minecraft_instance_dirs": [],
+            "offline_games": [],
             "applied_profiles": {},
             "dry_run": False,
         }
@@ -748,6 +749,22 @@ class UserConfigManager:
         self.data["minecraft_instance_dirs"] = folders
         self.save()
         return True
+
+    def is_offline_game(self, game_id: str) -> bool:
+        """The user released this anti-cheat game for offline use with mods."""
+        return game_id in self.data.get("offline_games", [])
+
+    def set_offline_game(self, game_id: str, offline: bool) -> None:
+        games = [g for g in self.data.get("offline_games", []) if g != game_id]
+        if offline:
+            games.append(game_id)
+        before = self.data.get("offline_games", [])
+        self.data["offline_games"] = games
+        try:
+            self.save()
+        except OSError:
+            self.data["offline_games"] = before
+            raise
 
     def get_applied_profile(self, game_id: str) -> dict[str, str] | None:
         profiles = self.data.get("applied_profiles", {})

@@ -303,8 +303,17 @@ class MainWindow(QMainWindow):
         self.restore_btn.setObjectName("DangerButton")
         self.restore_btn.clicked.connect(self._on_restore_clicked)
 
+        # Shown only for games with anti-cheat: the user may release one for offline play
+        self.offline_btn = QPushButton("Liberar offline")
+        self.offline_btn.setToolTip(
+            "Permite aplicar mods neste jogo apesar do anti-cheat, para jogar só offline."
+        )
+        self.offline_btn.clicked.connect(self._on_offline_clicked)
+        self.offline_btn.setVisible(False)
+
         action_row.addWidget(self.dry_run_checkbox)
         action_row.addStretch()
+        action_row.addWidget(self.offline_btn)
         action_row.addWidget(self.restore_btn)
         action_row.addWidget(self.apply_btn)
         right_layout.addLayout(action_row)
@@ -395,7 +404,7 @@ class MainWindow(QMainWindow):
 
         if not self.platform.startswith("win"):
             game = self.selected_game
-            eligible = game is not None and not game.anti_cheat.detected
+            eligible = game is not None and not self._is_blocked(game)
             cmd = self.engine.preview_proton(sel, self.gpu) if eligible else ""
             try:
                 launcher = self.engine.launcher_path(game) if eligible else None
@@ -488,7 +497,10 @@ class MainWindow(QMainWindow):
             src_item = QTableWidgetItem(game.source)
             dll_item = QTableWidgetItem(game.dll_summary)
 
-            if game.anti_cheat.detected:
+            if game.anti_cheat.detected and self.config_manager.is_offline_game(game.game_id):
+                ac_item = QTableWidgetItem(f"Liberado offline ({', '.join(game.anti_cheat.systems)})")
+                ac_item.setForeground(QColor("#e3b341"))
+            elif game.anti_cheat.detected:
                 ac_item = QTableWidgetItem("BLOQUEADO (Anti-Cheat)")
                 ac_item.setBackground(QColor("#561c22"))
                 ac_item.setForeground(QColor("#ffa198"))
@@ -533,7 +545,7 @@ class MainWindow(QMainWindow):
             f"{game.name} ({game.source})" if game else "Nenhum jogo selecionado"
         )
         self.selected_path_label.setText(str(game.install_dir) if game else "")
-        if game and game.anti_cheat.detected:
+        if game and self._is_blocked(game):
             self.log(f"[Escudo Anti-Cheat] '{game.name}' bloqueado: {', '.join(game.anti_cheat.systems)}")
             known = known_game(game)
             if known is not None and known.blocked_note:
@@ -578,13 +590,46 @@ class MainWindow(QMainWindow):
 
     def _update_game_actions(self) -> None:
         game = self.selected_game
-        eligible = (
-            game is not None and not game.anti_cheat.detected
-            and self._scan_thread is None and not self._task.running
-        )
+        idle = self._scan_thread is None and not self._task.running
+        eligible = game is not None and not self._is_blocked(game) and idle
         self.apply_btn.setEnabled(eligible)
         self.restore_btn.setEnabled(eligible and self.backup_manager.has_backup(game.game_id))
+        has_anti_cheat = game is not None and game.anti_cheat.detected
+        self.offline_btn.setVisible(has_anti_cheat)
+        self.offline_btn.setEnabled(has_anti_cheat and idle)
+        if has_anti_cheat:
+            offline = self.config_manager.is_offline_game(game.game_id)
+            self.offline_btn.setText("Bloquear de novo" if offline else "Liberar offline")
         self._update_inspector(focus_category="dlss_sr")
+
+    def _is_blocked(self, game: GameEntry) -> bool:
+        return game.anti_cheat.detected and not self.config_manager.is_offline_game(game.game_id)
+
+    def _on_offline_clicked(self) -> None:
+        game = self.selected_game
+        if game is None or not game.anti_cheat.detected:
+            return
+        if self.config_manager.is_offline_game(game.game_id):
+            self.config_manager.set_offline_game(game.game_id, False)
+            self.log(f"[Escudo Anti-Cheat] '{game.name}' voltou a ficar bloqueado.")
+        else:
+            systems = ", ".join(game.anti_cheat.systems)
+            answer = QMessageBox.warning(
+                self, "Liberar jogo com anti-cheat",
+                f"'{game.name}' usa {systems}. Liberar permite aplicar mods neste jogo para jogar "
+                "SOMENTE offline:\n\n"
+                "• abra o jogo direto pelo executável dele, sem o lançador do anti-cheat;\n"
+                "• nunca entre online com o mod instalado: isso pode levar a banimento;\n"
+                "• restaure o original antes de voltar a jogar online.\n\n"
+                "Liberar este jogo?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            self.config_manager.set_offline_game(game.game_id, True)
+            self.log(f"[Escudo Anti-Cheat] '{game.name}' liberado para uso offline ({systems}).")
+        self._filter_games_table()
 
     def _on_add_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Selecionar Pasta de Jogos")

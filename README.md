@@ -62,7 +62,8 @@ Por questões de licença, este repositório **não distribui** DLLs proprietár
 mods_repo/
 ├── OptiScaler/               # release do OptiScaler extraída inteira (precisa de OptiScaler.dll)
 ├── dlssg-to-fsr3/            # release Universal, inteira ou com uma variante de DLL
-└── dlssg_for_sm86/           # version.dll + dlssg_sm86.ini + pasta dlssg_sm86\ (release dlssg-release-*-x64.zip)
+├── dlssg_for_sm86/           # version.dll + dlssg_sm86.ini + pasta dlssg_sm86\ (release dlssg-release-*-x64.zip)
+└── streamline/               # Streamline 2.x + nvngx_dlssg.dll 310.x, para jogos com DLSS-G 3.x (SDK Streamline, bin\x64)
 ```
 
 - O OptiScaler (testado com a 0.9.5) usa o INI da release como modelo. Os arquivos de execução vão para a pasta do executável, com `OptiScaler.dll` renomeado para `dxgi.dll` por padrão. A opção `optiscaler_proxy` no `config.json` permite escolher outro nome compatível. A disponibilidade de Frame Generation depende do jogo, da API e da versão do OptiScaler. [Releases do OptiScaler](https://github.com/optiscaler/OptiScaler/releases) · [Opções de Frame Generation](https://github.com/optiscaler/OptiScaler/wiki/Frame-Generation-Options)
@@ -87,9 +88,10 @@ No Linux, **Copiar Comando de Inicialização** gera as opções do Steam. Apliq
 **Jogos com tratamento específico** (`core/game_profiles.py`):
 - **Cyberpunk 2077:** renderiza em `bin\x64\Cyberpunk2077.exe` (o `REDprelauncher.exe` da raiz é o lançador), usa Streamline com DLSS SR, RR e FG, e costuma ter CET e RED4ext na mesma pasta.
 - **Clair Obscur: Expedition 33:** Unreal Engine 5, renderiza em `Sandfall\Binaries\Win64\SandFall-Win64-Shipping.exe`. Com o dlssg_for_sm86 em jogos UE5 e driver 621.x, o app avisa do problema de cintilação que o autor do mod registra nesses drivers.
-- **Elden Ring:** sem DLSS nativo e com Easy Anti-Cheat; continua bloqueado, com a explicação de que mods de upscaler/FG só funcionam offline com o EAC desligado, o que o app não faz.
+- **Elden Ring:** sem DLSS nativo e com Easy Anti-Cheat; continua bloqueado, com a explicação de que mods de upscaler/FG só funcionam offline com o EAC desligado. O app não desativa o anti-cheat, e mesmo com "Liberar offline" não há DLSS FG no jogo para destravar.
+- **Lords of the Fallen:** Unreal Engine 5 com Easy Anti-Cheat (o `LOTF2.exe` da raiz é o lançador do anti-cheat; offline, abra `LOTF2\Binaries\Win64\LOTF2-Win64-Shipping.exe`). Traz o Streamline 2.2 com o DLSS-G 3.5 e esconde a opção de FG nas RTX 20/30: com o jogo liberado offline, o app atualiza o Streamline e liga `r.Streamline.DLSSG.Enable=1` no `Engine.ini` do usuário. A opção continua invisível no menu, mas o FG roda.
 
-Esses três foram preparados com instalações simuladas nos testes (layout das versões da Steam). O Clair Obscur também foi testado em jogo (RTX 3060, driver 621.47): adicionado pelo `Expedition33_Steam.exe` da raiz, o aplicativo usa o executável `-Shipping` e o dlssg_for_sm86 liga o DLSS FG 2x, confirmado pelo log do mod. O Cyberpunk 2077 (2.3 com Phantom Liberty, mesma RTX 3060) também: com o mod aplicado, a opção "DLSS Frame Generation" passa a aparecer em Gráfico > Geração de quadros; depois de escolhê-la e reiniciar o jogo (ele pede), o log mostra o DLSS-G 2x criado.
+Os perfis foram preparados com instalações simuladas nos testes (layout das versões da Steam). O Clair Obscur também foi testado em jogo (RTX 3060, driver 621.47): adicionado pelo `Expedition33_Steam.exe` da raiz, o aplicativo usa o executável `-Shipping` e o dlssg_for_sm86 liga o DLSS FG 2x, confirmado pelo log do mod. O Cyberpunk 2077 (2.3 com Phantom Liberty, mesma RTX 3060) também: com o mod aplicado, a opção "DLSS Frame Generation" passa a aparecer em Gráfico > Geração de quadros; depois de escolhê-la e reiniciar o jogo (ele pede), o log mostra o DLSS-G 2x criado. O Lords of the Fallen também (mesma RTX 3060): liberado offline e aberto pelo `-Shipping.exe`, com o Streamline 2.7.30 e o `Engine.ini` ajustado, o log mostra o DLSS-G criado no menu e na criação de personagem.
 
 **Testado de ponta a ponta:** The Witcher 3 (Steam, DX12) numa RTX 3060 com OptiScaler 0.9.5 e o dlssg-to-fsr3 incluído: 170 FPS exibidos com Frame Generation contra 104 sem, no mesmo ponto do jogo.
 
@@ -187,5 +189,6 @@ O pacote instala o aplicativo em `/opt/universal-upscale-studio/`, cria o comand
 
 ## Segurança e Escudo Anti-Cheat
 - O escudo procura nomes exatos de arquivos e pastas de **EasyAntiCheat**, **BattlEye**, **Vanguard**, **FACEIT**, **RICOCHET**, **XIGNCODE3**, **Anti-Cheat Expert (ACE)**, **NC Guard**, **nProtect GameGuard**, **EA AntiCheat**, **PunkBuster** e o anti-cheat da HoYoverse (**mhyprot / HoYoKProtect**), além dos executáveis do VALORANT (Vanguard) (nomes de assets que só contêm essas palavras não bloqueiam o jogo) e repete a inspeção antes de gravar. Títulos cujo anti-cheat não deixa arquivos na pasta, como os jogos VAC da Valve (CS2, Dota 2, TF2, Deadlock) e Where Winds Meet, são bloqueados pelo appid da Steam. Jogos com assinaturas detectadas ou diretórios inacessíveis são bloqueados.
+- **Liberar offline.** Num jogo bloqueado, o botão "Liberar offline" permite aplicar mods mesmo assim, depois de uma confirmação: o jogo deve ser aberto direto pelo executável dele, sem o lançador do anti-cheat, e nunca online com o mod instalado (risco de banimento). "Bloquear de novo" desfaz a liberação.
 - Antes de modificar arquivos, o aplicativo grava um manifesto com os hashes SHA-256 em `backups/<game_id>/manifest.json`. A restauração verifica o backup antes de sobrescrever arquivos.
 - A restauração não depende do escudo: um jogo que ganhou anti-cheat numa atualização ainda pode ser restaurado. Arquivos que mudaram depois da aplicação (por exemplo, numa atualização do jogo) são mantidos e informados. Se o perfil NVIDIA ou a configuração do launcher não puderem ser restaurados, os arquivos do jogo voltam mesmo assim e o aplicativo diz o que conferir à mão.
